@@ -1676,6 +1676,10 @@ namespace ORB_SLAM3
         // ==========================================
         auto t6 = std::chrono::steady_clock::now();
         if(mState == OK && mbEnableDynamicRemoval && mpAtlas->GetAllKeyFrames().size() > 1) { 
+            // Acquire Map Update Lock to prevent race condition / crash with LocalBundleAdjustment
+            Map* pCurrentMap = mpAtlas->GetCurrentMap();
+            unique_lock<mutex> mapLock(pCurrentMap->mMutexMapUpdate);
+
             std::map<uchar, std::vector<int>> instanceFeatureMapping;
             for(int i = 0; i < mCurrentFrame.N; i++) {
                 int u_f = cvRound(mCurrentFrame.mvKeysUn[i].pt.x);
