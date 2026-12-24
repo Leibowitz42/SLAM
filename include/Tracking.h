@@ -212,6 +212,7 @@ public:
 #endif
     // 无论 REGISTER_TIMES 宏是否可用都公开的向量，以方便统计所有的模块
     vector<double> vdYolo_ms;
+    vector<double> vdDilate_ms;
     vector<double> vdORB_ms;
     vector<double> vdPoseTrack_ms;
     vector<double> vdGeomCheck_ms;

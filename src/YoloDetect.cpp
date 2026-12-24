@@ -8,6 +8,7 @@
 #include<opencv2/opencv.hpp>
 #include <YoloDetect.h>
 #include <set>
+#include <cstdlib>
 
 // using namespace dnn;
 // using namespace dnn;
@@ -26,6 +27,12 @@ YoloDetection::YoloDetection()
     // When compiled on PC, default to the ONNX graph backend.
     std::string model_path_seg = "models/yolo26n-seg.onnx";
 #endif
+    if (const char* env_model = std::getenv("SLAM_MODEL_PATH")) {
+        if (env_model[0] != '\0') {
+            model_path_seg = env_model;
+        }
+    }
+    std::cout << "[Config] YOLO model path: " << model_path_seg << std::endl;
 
 #ifdef USE_TENSORRT
     if (endsWith(model_path_seg, ".engine")) {

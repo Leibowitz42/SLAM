@@ -20,6 +20,7 @@
 #include<algorithm>
 #include<fstream>
 #include<chrono>
+#include<cstdlib>
 
 #include<opencv2/core/core.hpp>
 
@@ -42,19 +43,18 @@ int main(int argc, char **argv)
     }
 
     // =====================================================================
-    // [NOVELTY 2]: Ablation Study for UMA Zero-Copy Optimization
+    // Runtime configuration (env overrides compile-time defaults)
     // =====================================================================
-#if USE_UMA_ZERO_COPY
-    cout << "\n==================================================" << endl;
-    cout << " [ABLATION] UMA ZERO-COPY IS ENABLED (OURS)" << endl;
-    cout << "==================================================\n" << endl;
-    // SetCudaPinnedAllocator(); // <-- REMOVED! Do NOT override global allocator!
-#else
-    cout << "\n==================================================" << endl;
-    cout << " [ABLATION] UMA ZERO-COPY IS DISABLED (BASELINE)" << endl;
-    cout << " Standard malloc will be used for OpenCV." << endl;
-    cout << "==================================================\n" << endl;
-#endif
+    bool bUseUmaZeroCopy = (USE_UMA_ZERO_COPY != 0);
+    if (const char* env_uma = std::getenv("SLAM_UMA_ZERO_COPY"))
+        bUseUmaZeroCopy = (std::atoi(env_uma) != 0);
+
+    bool bUseViewer = false;
+    if (const char* env_viewer = std::getenv("SLAM_USE_VIEWER"))
+        bUseViewer = (std::atoi(env_viewer) != 0);
+
+    cout << "[Config] UMA Zero-Copy: " << (bUseUmaZeroCopy ? "ENABLED" : "DISABLED") << endl;
+    cout << "[Config] Viewer: " << (bUseViewer ? "ENABLED" : "DISABLED") << endl;
 
     // Retrieve paths to images
     vector<string> vstrImageFilenamesRGB;
@@ -77,7 +77,7 @@ int main(int argc, char **argv)
     }
 
     // Create SLAM system. It initializes all system threads and gets ready to process frames.
-    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::RGBD,true);
+    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::RGBD,bUseViewer);
     float imageScale = SLAM.GetImageScale();
     // Vector for tracking time statistics
     vector<float> vTimesTrack;
@@ -92,14 +92,12 @@ int main(int argc, char **argv)
     for(int ni=0; ni<nImages; ni++)
     {
         // Read image and depthmap from file
-#if USE_UMA_ZERO_COPY
-        SetCudaPinnedAllocator();
-#endif
+        if (bUseUmaZeroCopy)
+            SetCudaPinnedAllocator();
         imRGB = cv::imread(string(argv[3])+"/"+vstrImageFilenamesRGB[ni],cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
         imD = cv::imread(string(argv[3])+"/"+vstrImageFilenamesD[ni],cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
-#if USE_UMA_ZERO_COPY
-        cv::Mat::setDefaultAllocator(nullptr); // Reset to default for the rest of SLAM
-#endif
+        if (bUseUmaZeroCopy)
+            cv::Mat::setDefaultAllocator(nullptr); // Reset to default for the rest of SLAM
         double tframe = vTimestamps[ni];
 
         if(imRGB.empty())

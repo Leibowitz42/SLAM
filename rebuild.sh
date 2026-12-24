@@ -13,8 +13,8 @@ cd build
 
 # 2. 只有在没有生成过 build 配置文件时才运行完整的 cmake
 if [ ! -f "Makefile" ]; then
-    echo ">>> 运行初次 CMake 配置..."
-    cmake ..
+    echo ">>> 运行初次 CMake 配置 (Release Mode)..."
+    cmake -DCMAKE_BUILD_TYPE=Release ..
 fi
 
 # 内存 8GB，限制并行数为2

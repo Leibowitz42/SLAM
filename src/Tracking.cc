@@ -17,6 +17,7 @@
 #include <mutex>
 #include <iostream>
 #include <future>
+#include <cstdlib>
 
 using namespace std;
 
@@ -584,9 +585,10 @@ namespace ORB_SLAM3
     void Tracking::PrintAverageTimes()
     {
         if(vdTotal_ms.empty()) return;
-        double sumYolo = 0, sumOrb = 0, sumPose = 0, sumGeom = 0, sumTotal = 0;
+        double sumYolo = 0, sumDilate = 0, sumOrb = 0, sumPose = 0, sumGeom = 0, sumTotal = 0;
         for (size_t i = 0; i < vdTotal_ms.size(); i++) {
             sumYolo += vdYolo_ms[i];
+            sumDilate += vdDilate_ms[i];
             sumOrb += vdORB_ms[i];
             sumPose += vdPoseTrack_ms[i];
             sumGeom += vdGeomCheck_ms[i];
@@ -598,6 +600,7 @@ namespace ORB_SLAM3
         cout << "   Module Average Processing Time (ms)  " << endl;
         cout << "========================================" << endl;
         cout << " YOLO Segmentation : " << fixed << setprecision(3) << sumYolo/n << " ms" << endl;
+        cout << " Mask Dilation     : " << sumDilate/n << " ms" << endl;
         cout << " ORB Extraction    : " << sumOrb/n << " ms" << endl;
         cout << " Pose Tracking     : " << sumPose/n << " ms" << endl;
         cout << " Dynamic GeomCheck : " << sumGeom/n << " ms" << endl;
@@ -1588,31 +1591,51 @@ namespace ORB_SLAM3
         // Predictive Masking (Mask Propagation):
         // Since YOLO is running asynchronously, we cannot use its mask immediately 
         // to filter ORB extraction for THIS frame. Instead, we propagate the mask 
-        // from the previous frame (t-1). We heavily dilate it (31x31) to account 
+        // from the previous frame (t-1). We heavily dilate it to account 
         // for any potential movement of the object between frames.
         static int dilated_save_counter = 0;
         dilated_save_counter++;
 
-        if(!lastMask.empty()) {
-            cv::Mat dilatedMask;
-            cv::dilate(lastMask, dilatedMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(31, 31)));
-            mpORBextractorLeft->mInstanceMap = dilatedMask; // Pre-filter features in ORB quadtree
-
-            /*
-            // =========================================================
-            // [Added for Paper Visualization]: Save dilated mask to disk
-            // =========================================================
-            if(dilated_save_counter == 100 || dilated_save_counter == 101 || dilated_save_counter == 102) {
-                cv::Mat visMask;
-                cv::threshold(dilatedMask, visMask, 0, 255, cv::THRESH_BINARY);
-                std::string filename = "dilated_mask_" + std::to_string(dilated_save_counter) + ".png";
-                cv::imwrite(filename, visMask);
-                
-                // Also save the original RGB dataset image for correspondence
-                std::string imgFilename = "original_image_" + std::to_string(dilated_save_counter) + ".png";
-                cv::imwrite(imgFilename, InputImage);
+        static int sDilateKernel = []() {
+            int k = 31;
+            if (const char* env_k = std::getenv("SLAM_DILATE_KERNEL")) {
+                k = std::atoi(env_k);
             }
-            */
+            if (k < 1) k = 1;
+            if (k % 2 == 0) k += 1;
+            return k;
+        }();
+        static bool sDilateDownsample = []() {
+            if (const char* env_ds = std::getenv("SLAM_DILATE_DOWNSAMPLE")) {
+                return std::atoi(env_ds) != 0;
+            }
+            return false;
+        }();
+        static int sDilateDsKernel = std::max(3, (sDilateKernel / 4) | 1);
+        static bool sDilateConfigLogged = false;
+        if (!sDilateConfigLogged) {
+            cout << "[Config] Mask Dilation: kernel=" << sDilateKernel << "x" << sDilateKernel
+                 << ", downsample=" << (sDilateDownsample ? 1 : 0)
+                 << " (ds_kernel=" << sDilateDsKernel << "x" << sDilateDsKernel << ")" << endl;
+            sDilateConfigLogged = true;
+        }
+
+        double time_dilate = 0.0;
+        if(!lastMask.empty()) {
+            auto t_dilate_start = std::chrono::steady_clock::now();
+            cv::Mat dilatedMask;
+            if (sDilateDownsample) {
+                // Downsample the mask by 4x for fast dilation on CPU
+                cv::Mat downsampledMask, downsampledDilated;
+                cv::resize(lastMask, downsampledMask, cv::Size(), 0.25, 0.25, cv::INTER_NEAREST);
+                cv::dilate(downsampledMask, downsampledDilated, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateDsKernel, sDilateDsKernel)));
+                cv::resize(downsampledDilated, dilatedMask, lastMask.size(), 0, 0, cv::INTER_NEAREST);
+            } else {
+                cv::dilate(lastMask, dilatedMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateKernel, sDilateKernel)));
+            }
+            mpORBextractorLeft->mInstanceMap = dilatedMask; // Pre-filter features in ORB quadtree
+            auto t_dilate_end = std::chrono::steady_clock::now();
+            time_dilate = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_dilate_end - t_dilate_start).count();
         } else {
             mpORBextractorLeft->mInstanceMap = cv::Mat();
         }
@@ -1646,7 +1669,7 @@ namespace ORB_SLAM3
         // and YOLO takes ~15ms, they overlap perfectly, hiding the YOLO latency!
         cv::Mat currentMask = future_yolo.get();
         auto t1 = std::chrono::steady_clock::now();
-        double time_yolo = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count() - time_orb;
+        double time_yolo = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count() - time_orb - time_dilate;
         if(time_yolo < 0) time_yolo = 0.001; // YOLO finished before ORB
 
         // Save the precise mask to propagate to the next frame
@@ -1702,7 +1725,10 @@ namespace ORB_SLAM3
                         mCurrentFrame.mvbOutlier[idx] = true;
                         mCurrentFrame.mvbDynamic[idx] = true;
                         if(mCurrentFrame.mvpMapPoints[idx]) {
-                            mCurrentFrame.mvpMapPoints[idx]->SetBadFlag();
+                            // [CRITICAL FIX]: Avoid calling SetBadFlag() directly in Tracking thread to prevent
+                            // race conditions / Segmentation faults with LocalBundleAdjustment in mapping thread.
+                            // Simply disassociating the point from current frame is highly effective; culling
+                            // thread in LocalMapping will safely cull it later due to low stable observations.
                             mCurrentFrame.mvpMapPoints[idx] = static_cast<MapPoint*>(NULL);
                         }
                     }
@@ -1718,17 +1744,19 @@ namespace ORB_SLAM3
         // =============== 打印单帧模块耗时分析 ===============
         if(mbEnableTimingStats) {
             cout << "[Timing ms] YOLO: " << time_yolo 
+                 << " | Dilate: " << time_dilate
                  << " | ORB: " << time_orb 
                  << " | Pose Track: " << time_track 
                  << " | Geom Check: " << time_geom_check 
-                 << " | TOTAL: " << (time_yolo + time_orb + time_track + time_geom_check) << " ms" << endl;
+                 << " | TOTAL: " << (time_yolo + time_dilate + time_orb + time_track + time_geom_check) << " ms" << endl;
         }
 
         vdYolo_ms.push_back(time_yolo);
+        vdDilate_ms.push_back(time_dilate);
         vdORB_ms.push_back(time_orb);
         vdPoseTrack_ms.push_back(time_track);
         vdGeomCheck_ms.push_back(time_geom_check);
-        vdTotal_ms.push_back(time_yolo + time_orb + time_track + time_geom_check);
+        vdTotal_ms.push_back(time_yolo + time_dilate + time_orb + time_track + time_geom_check);
 
         mpDetector->mmDetectMap.clear();
         mpDetector->mask.release();

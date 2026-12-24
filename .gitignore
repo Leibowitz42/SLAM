@@ -79,3 +79,6 @@ my_settings.txt
 borrar/*
 
 */ExecMean.txt
+
+# Platform-specific TensorRT engines
+*.engine
