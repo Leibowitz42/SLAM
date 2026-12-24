@@ -606,6 +606,20 @@ namespace ORB_SLAM3
         cout << " Dynamic GeomCheck : " << sumGeom/n << " ms" << endl;
         cout << "----------------------------------------" << endl;
         cout << " Total Per Frame   : " << sumTotal/n << " ms" << endl;
+        if (!vnExtractedORB.empty()) {
+            double sumExt = 0, sumRet = 0, sumInl = 0, sumRem = 0;
+            for (size_t i = 0; i < vnExtractedORB.size(); i++) {
+                sumExt += vnExtractedORB[i];
+                sumRet += vnRetainedORB[i];
+                sumInl += vnTrackedInliers[i];
+                sumRem += vnGeomRemoved[i];
+            }
+            double fn = vnExtractedORB.size();
+            cout << " Avg Extracted ORB : " << fixed << setprecision(1) << sumExt/fn << endl;
+            cout << " Avg Retained ORB  : " << fixed << setprecision(1) << sumRet/fn << endl;
+            cout << " Avg Tracked Inlier: " << fixed << setprecision(1) << sumInl/fn << endl;
+            cout << " Avg Geom Removed  : " << fixed << setprecision(2) << sumRem/fn << endl;
+        }
         cout << "========================================" << endl << endl;
     }
 
@@ -1757,6 +1771,21 @@ namespace ORB_SLAM3
         vdPoseTrack_ms.push_back(time_track);
         vdGeomCheck_ms.push_back(time_geom_check);
         vdTotal_ms.push_back(time_yolo + time_dilate + time_orb + time_track + time_geom_check);
+        int nExtracted = mCurrentFrame.N;
+        int nGeomRem = 0;
+        int nTrackedInl = 0;
+        for (int i = 0; i < nExtracted; i++) {
+            bool isDyn = (i < (int)mCurrentFrame.mvbDynamic.size()) && mCurrentFrame.mvbDynamic[i];
+            if (isDyn) {
+                nGeomRem++;
+            } else if (mCurrentFrame.mvpMapPoints[i] && !mCurrentFrame.mvbOutlier[i]) {
+                nTrackedInl++;
+            }
+        }
+        vnExtractedORB.push_back(nExtracted);
+        vnRetainedORB.push_back(nExtracted - nGeomRem);
+        vnTrackedInliers.push_back(nTrackedInl);
+        vnGeomRemoved.push_back(nGeomRem);
 
         mpDetector->mmDetectMap.clear();
         mpDetector->mask.release();
@@ -3555,7 +3584,29 @@ namespace ORB_SLAM3
         // - epipolar_dist_th: 对极距离阈值（像素单位）
         //   静态点到对极线的距离应该接近0，超过此阈值认为违反约束
         const float th = 3.841; // 卡方分布阈值 (1自由度，95%置信度)
-        const float epipolar_dist_th = 3.5; // 像素距离阈值（调大使检测更敏感）
+        static float sEpipolarDistTh = []() {
+            float v = 3.5f;
+            if (const char* env_e = std::getenv("SLAM_EPIPOLAR_DIST_TH")) {
+                float parsed = static_cast<float>(std::atof(env_e));
+                if (parsed > 0.0f) v = parsed;
+            }
+            return v;
+        }();
+        static float sVoteRatioTh = []() {
+            float v = 0.3f;
+            if (const char* env_v = std::getenv("SLAM_VOTE_RATIO_TH")) {
+                float parsed = static_cast<float>(std::atof(env_v));
+                if (parsed >= 0.0f && parsed <= 1.0f) v = parsed;
+            }
+            return v;
+        }();
+        static bool sGeomCfgLogged = false;
+        if (!sGeomCfgLogged) {
+            cout << "[Config] Dynamic GeomCheck: epipolar_dist_th=" << sEpipolarDistTh
+                 << ", vote_ratio_th=" << sVoteRatioTh << endl;
+            sGeomCfgLogged = true;
+        }
+        const float epipolar_dist_th = sEpipolarDistTh;
 
         // ========== 步骤4: 遍历当前帧中属于该实例的特征点 ==========
         bool bCheckWithMapPoints = true; // 使用已有的地图点进行检查
@@ -3661,7 +3712,7 @@ namespace ORB_SLAM3
         if(total_checks < 3) return false; // 样本不足，保守起见认为静止
         
         // 计算违反约束的比例，超过30%则判定为动态
-        return (float)dynamic_votes / total_checks > 0.3;
+        return (float)dynamic_votes / total_checks > sVoteRatioTh;
     }
 
     // 辅助函数：计算 Patch 方差
