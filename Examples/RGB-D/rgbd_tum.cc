@@ -53,8 +53,13 @@ int main(int argc, char **argv)
     if (const char* env_viewer = std::getenv("SLAM_USE_VIEWER"))
         bUseViewer = (std::atoi(env_viewer) != 0);
 
+    bool bGlobalPinned = false;
+    if (const char* env_gp = std::getenv("SLAM_GLOBAL_PINNED"))
+        bGlobalPinned = (std::atoi(env_gp) != 0);
+
     cout << "[Config] UMA Zero-Copy: " << (bUseUmaZeroCopy ? "ENABLED" : "DISABLED") << endl;
     cout << "[Config] Viewer: " << (bUseViewer ? "ENABLED" : "DISABLED") << endl;
+    cout << "[Config] Global Pinned Allocator: " << (bGlobalPinned ? "ENABLED" : "DISABLED") << endl;
 
     // Retrieve paths to images
     vector<string> vstrImageFilenamesRGB;
@@ -88,15 +93,17 @@ int main(int argc, char **argv)
     cout << "Images in the sequence: " << nImages << endl << endl;
 
     // Main loop
+    if (bGlobalPinned)
+        SetCudaPinnedAllocator();
     cv::Mat imRGB, imD;
     for(int ni=0; ni<nImages; ni++)
     {
         // Read image and depthmap from file
-        if (bUseUmaZeroCopy)
+        if (bUseUmaZeroCopy && !bGlobalPinned)
             SetCudaPinnedAllocator();
         imRGB = cv::imread(string(argv[3])+"/"+vstrImageFilenamesRGB[ni],cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
         imD = cv::imread(string(argv[3])+"/"+vstrImageFilenamesD[ni],cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
-        if (bUseUmaZeroCopy)
+        if (bUseUmaZeroCopy && !bGlobalPinned)
             cv::Mat::setDefaultAllocator(nullptr); // Reset to default for the rest of SLAM
         double tframe = vTimestamps[ni];
 
@@ -147,6 +154,8 @@ int main(int argc, char **argv)
 
     // Stop all threads
     SLAM.Shutdown();
+    if (bGlobalPinned)
+        cv::Mat::setDefaultAllocator(nullptr);
 
     // Tracking time statistics
     sort(vTimesTrack.begin(),vTimesTrack.end());
