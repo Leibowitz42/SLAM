@@ -217,6 +217,8 @@ public:
     vector<double> vdPoseTrack_ms;
     vector<double> vdGeomCheck_ms;
     vector<double> vdTotal_ms;
+    vector<double> vdYoloPure_ms;
+    vector<double> vdSyncWait_ms;
     vector<int> vnExtractedORB;
     vector<int> vnRetainedORB;
     vector<int> vnTrackedInliers;

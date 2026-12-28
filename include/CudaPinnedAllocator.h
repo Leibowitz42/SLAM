@@ -43,7 +43,7 @@ public:
             if (total >= 100000) {
                 void* ptr = nullptr;
                 // Use cudaHostAllocDefault to ensure CPU caching on Jetson while keeping it Pinned.
-                cudaError_t err = cudaHostAlloc(&ptr, total, cudaHostAllocDefault);
+                cudaError_t err = cudaHostAlloc(&ptr, total, cudaHostAllocMapped);
                 if (err != cudaSuccess) {
                     std::cerr << "cudaHostAlloc failed: " << cudaGetErrorString(err) << " (Size: " << total << ")" << std::endl;
                     ptr = malloc(total);

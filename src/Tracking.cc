@@ -1,3 +1,4 @@
+#include <fstream>
 #include "Tracking.h"
 #include <opencv2/core/eigen.hpp>
 
@@ -599,6 +600,13 @@ namespace ORB_SLAM3
         cout << endl << "========================================" << endl;
         cout << "   Module Average Processing Time (ms)  " << endl;
         cout << "========================================" << endl;
+        double sumYoloPure = 0, sumSyncWait = 0;
+        for (size_t i = 0; i < vdYoloPure_ms.size(); i++) sumYoloPure += vdYoloPure_ms[i];
+        for (size_t i = 0; i < vdSyncWait_ms.size(); i++) sumSyncWait += vdSyncWait_ms[i];
+        double npure = vdYoloPure_ms.empty() ? 1.0 : (double)vdYoloPure_ms.size();
+        double nsync = vdSyncWait_ms.empty() ? 1.0 : (double)vdSyncWait_ms.size();
+        cout << " YOLO Pure Infer   : " << fixed << setprecision(3) << sumYoloPure/npure << " ms" << endl;
+        cout << " AMP Sync Wait     : " << fixed << setprecision(3) << sumSyncWait/nsync << " ms" << endl;
         cout << " YOLO Segmentation : " << fixed << setprecision(3) << sumYolo/n << " ms" << endl;
         cout << " Mask Dilation     : " << sumDilate/n << " ms" << endl;
         cout << " ORB Extraction    : " << sumOrb/n << " ms" << endl;
@@ -606,6 +614,24 @@ namespace ORB_SLAM3
         cout << " Dynamic GeomCheck : " << sumGeom/n << " ms" << endl;
         cout << "----------------------------------------" << endl;
         cout << " Total Per Frame   : " << sumTotal/n << " ms" << endl;
+        if (const char* csv_path = std::getenv("SLAM_TIMING_CSV")) {
+            if (csv_path[0] != '\0') {
+                std::ofstream fcsv(csv_path);
+                if (fcsv.is_open()) {
+                    fcsv << "frame_idx,yolo_pure_ms,dilate_ms,orb_ms,sync_wait_ms,track_ms,geom_ms,total_ms\n";
+                    for (size_t i = 0; i < vdTotal_ms.size(); i++) {
+                        double yp = (i < vdYoloPure_ms.size()) ? vdYoloPure_ms[i] : 0.0;
+                        double sw = (i < vdSyncWait_ms.size()) ? vdSyncWait_ms[i] : 0.0;
+                        fcsv << i << "," << fixed << setprecision(4)
+                             << yp << "," << vdDilate_ms[i] << "," << vdORB_ms[i] << ","
+                             << sw << "," << vdPoseTrack_ms[i] << "," << vdGeomCheck_ms[i] << ","
+                             << vdTotal_ms[i] << "\n";
+                    }
+                    fcsv.close();
+                    cout << "[Timing CSV] Wrote " << vdTotal_ms.size() << " rows to " << csv_path << endl;
+                }
+            }
+        }
         if (!vnExtractedORB.empty()) {
             double sumExt = 0, sumRet = 0, sumInl = 0, sumRem = 0;
             for (size_t i = 0; i < vnExtractedORB.size(); i++) {
@@ -1565,42 +1591,41 @@ namespace ORB_SLAM3
         static std::map<int, int> mmDetectMapStore;
         static cv::Mat staticRawMask;
 
-        auto t0 = std::chrono::steady_clock::now();
+        static bool sAsyncYolo = []() {
+            if (const char* env_a = std::getenv("SLAM_ASYNC_YOLO")) {
+                return std::atoi(env_a) != 0;
+            }
+            return true;
+        }();
+        static bool sAsyncConfigLogged = false;
+        if (!sAsyncConfigLogged) {
+            cout << "[Config] Async YOLO (AMP): " << (sAsyncYolo ? "ENABLED" : "DISABLED") << endl;
+            sAsyncConfigLogged = true;
+        }
 
-        // =========================================================================
-        // [NOVELTY 1]: Asynchronous Mask Propagation (AMP) Mechanism
-        // =========================================================================
-        // We fork the YOLOv8 semantic segmentation into an asynchronous thread.
-        // This decouples the heavy neural network inference from the main ORB 
-        // tracking thread, preventing frame drops in the SLAM system.
-        auto future_yolo = std::async(std::launch::async, [&]() {
+        auto t0 = std::chrono::steady_clock::now();
+        double yolo_pure_ms = 0.0;
+        auto run_yolo_task = [&]() {
+            auto ty0 = std::chrono::steady_clock::now();
             mpDetector->GetImage(InputImage);
             mpDetector->Detect();
             cv::Mat rMask = mpDetector->mInstanceMap.clone();
-            // Erosion shrinks the mask slightly to prevent rejecting valid edge 
-            // features belonging to the static background behind dynamic objects.
             if (!rMask.empty()) {
                 cv::Mat element = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
                 cv::erode(rMask, rMask, element);
             }
-
-            /*
-            // =========================================================
-            // [Added for Paper Visualization]: Save eroded mask to disk
-            // =========================================================
-            static int mask_save_counter = 0;
-            mask_save_counter++;
-            // Save 3 consecutive frames (e.g., 100, 101, 102) for paper figures
-            if((mask_save_counter == 100 || mask_save_counter == 101 || mask_save_counter == 102) && !rMask.empty()) {
-                cv::Mat visMask;
-                // Convert low ID values (e.g., chairs ID 1, 2) to 255 (white) for clear visibility
-                cv::threshold(rMask, visMask, 0, 255, cv::THRESH_BINARY);
-                std::string filename = "eroded_mask_" + std::to_string(mask_save_counter) + ".png";
-                cv::imwrite(filename, visMask);
-            }
-            */
+            auto ty1 = std::chrono::steady_clock::now();
+            yolo_pure_ms = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(ty1 - ty0).count();
             return rMask;
-        });
+        };
+
+        std::future<cv::Mat> future_yolo;
+        cv::Mat syncMask;
+        if (sAsyncYolo) {
+            future_yolo = std::async(std::launch::async, run_yolo_task);
+        } else {
+            syncMask = run_yolo_task();
+        }
 
         // Predictive Masking (Mask Propagation):
         // Since YOLO is running asynchronously, we cannot use its mask immediately 
@@ -1681,10 +1706,20 @@ namespace ORB_SLAM3
         // =========================================================================
         // Wait for the YOLO thread to finish. Because ORB extraction takes ~10-15ms 
         // and YOLO takes ~15ms, they overlap perfectly, hiding the YOLO latency!
-        cv::Mat currentMask = future_yolo.get();
-        auto t1 = std::chrono::steady_clock::now();
-        double time_yolo = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t0).count() - time_orb - time_dilate;
-        if(time_yolo < 0) time_yolo = 0.001; // YOLO finished before ORB
+        cv::Mat currentMask;
+        double sync_wait_ms = 0.0;
+        double time_yolo = 0.0;
+        if (sAsyncYolo) {
+            currentMask = future_yolo.get();
+            auto t1 = std::chrono::steady_clock::now();
+            sync_wait_ms = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t3).count();
+            if (sync_wait_ms < 0.0) sync_wait_ms = 0.0;
+            time_yolo = sync_wait_ms;
+        } else {
+            currentMask = syncMask;
+            sync_wait_ms = 0.0;
+            time_yolo = yolo_pure_ms;
+        }
 
         // Save the precise mask to propagate to the next frame
         lastMask = currentMask.clone();
@@ -1766,6 +1801,8 @@ namespace ORB_SLAM3
         }
 
         vdYolo_ms.push_back(time_yolo);
+        vdYoloPure_ms.push_back(yolo_pure_ms);
+        vdSyncWait_ms.push_back(sync_wait_ms);
         vdDilate_ms.push_back(time_dilate);
         vdORB_ms.push_back(time_orb);
         vdPoseTrack_ms.push_back(time_track);

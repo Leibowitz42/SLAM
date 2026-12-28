@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include "gpu_preprocess.h"
 #include <iostream>
@@ -150,18 +151,38 @@ void gpuPreprocessExecuteDirect(GpuPreprocessContext& ctx,
     // before launching the fused preprocessing kernel entirely in local GPU VRAM.
     size_t src_bytes = (size_t)src_step * src_height;
     
+    static bool sForceZeroCopy = []() {
+        if (const char* env_zc = std::getenv("SLAM_FORCE_ZERO_COPY_KERNEL")) {
+            return std::atoi(env_zc) != 0;
+        }
+        return false;
+    }();
+    static bool sZeroCopyLogged = false;
+    if (!sZeroCopyLogged) {
+        std::cout << "[Config] Force Zero-Copy Kernel: " << (sForceZeroCopy ? "ENABLED" : "DISABLED") << std::endl;
+        sZeroCopyLogged = true;
+    }
+
     bool is_device_accessible = false;
+    const uint8_t* kernel_src = src_data;
     cudaPointerAttributes attributes;
     // In CUDA, if pointer is not registered, this returns an error which we can ignore.
     if (cudaPointerGetAttributes(&attributes, src_data) == cudaSuccess) {
         if (attributes.type == cudaMemoryTypeDevice || attributes.type == cudaMemoryTypeManaged) {
             is_device_accessible = true;
+        } else if (sForceZeroCopy && attributes.type == cudaMemoryTypeHost) {
+            void* dev_ptr = nullptr;
+            if (cudaHostGetDevicePointer(&dev_ptr, (void*)src_data, 0) == cudaSuccess && dev_ptr != nullptr) {
+                kernel_src = (const uint8_t*)dev_ptr;
+                is_device_accessible = true;
+            } else {
+                cudaGetLastError();
+                std::cerr << "[GPU Preprocess] WARN: cudaHostGetDevicePointer failed, falling back to H2D DMA." << std::endl;
+            }
         }
     } else {
         cudaGetLastError(); // Clear the error from the driver
     }
-
-    const uint8_t* kernel_src = src_data;
 
     if (!is_device_accessible) {
         if (src_bytes > ctx.max_src_bytes) {
