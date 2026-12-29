@@ -633,17 +633,19 @@ namespace ORB_SLAM3
             }
         }
         if (!vnExtractedORB.empty()) {
-            double sumExt = 0, sumRet = 0, sumInl = 0, sumRem = 0;
+            double sumExt = 0, sumRet = 0, sumInl = 0, sumRem = 0, sumSem = 0;
             for (size_t i = 0; i < vnExtractedORB.size(); i++) {
                 sumExt += vnExtractedORB[i];
                 sumRet += vnRetainedORB[i];
                 sumInl += vnTrackedInliers[i];
                 sumRem += vnGeomRemoved[i];
+                if (i < vnSemPurged.size()) sumSem += vnSemPurged[i];
             }
             double fn = vnExtractedORB.size();
             cout << " Avg Extracted ORB : " << fixed << setprecision(1) << sumExt/fn << endl;
             cout << " Avg Retained ORB  : " << fixed << setprecision(1) << sumRet/fn << endl;
             cout << " Avg Tracked Inlier: " << fixed << setprecision(1) << sumInl/fn << endl;
+            cout << " Avg Sem Purged    : " << fixed << setprecision(2) << sumSem/fn << endl;
             cout << " Avg Geom Removed  : " << fixed << setprecision(2) << sumRem/fn << endl;
         }
         cout << "========================================" << endl << endl;
@@ -1660,17 +1662,34 @@ namespace ORB_SLAM3
         }
 
         double time_dilate = 0.0;
-        if(!lastMask.empty()) {
+        bool bUseGeomV2 = []() {
+            if (const char* env_v2 = std::getenv("SLAM_GEOM_V2")) {
+                return std::atoi(env_v2) != 0;
+            }
+            return true;
+        }();
+        bool bHasGeomMask = bUseGeomV2 && !mGeomDynamicMask.empty();
+        if(!lastMask.empty() || bHasGeomMask) {
             auto t_dilate_start = std::chrono::steady_clock::now();
             cv::Mat dilatedMask;
-            if (sDilateDownsample) {
-                // Downsample the mask by 4x for fast dilation on CPU
-                cv::Mat downsampledMask, downsampledDilated;
-                cv::resize(lastMask, downsampledMask, cv::Size(), 0.25, 0.25, cv::INTER_NEAREST);
-                cv::dilate(downsampledMask, downsampledDilated, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateDsKernel, sDilateDsKernel)));
-                cv::resize(downsampledDilated, dilatedMask, lastMask.size(), 0, 0, cv::INTER_NEAREST);
-            } else {
-                cv::dilate(lastMask, dilatedMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateKernel, sDilateKernel)));
+            if (!lastMask.empty()) {
+                if (sDilateDownsample) {
+                    cv::Mat downsampledMask, downsampledDilated;
+                    cv::resize(lastMask, downsampledMask, cv::Size(), 0.25, 0.25, cv::INTER_NEAREST);
+                    cv::dilate(downsampledMask, downsampledDilated, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateDsKernel, sDilateDsKernel)));
+                    cv::resize(downsampledDilated, dilatedMask, lastMask.size(), 0, 0, cv::INTER_NEAREST);
+                } else {
+                    cv::dilate(lastMask, dilatedMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateKernel, sDilateKernel)));
+                }
+            }
+            if (bHasGeomMask) {
+                cv::Mat geomDil;
+                cv::dilate(mGeomDynamicMask, geomDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(15, 15)));
+                if (dilatedMask.empty()) {
+                    dilatedMask = geomDil;
+                } else if (geomDil.size() == dilatedMask.size()) {
+                    dilatedMask.setTo(255, geomDil > 0);
+                }
             }
             mpORBextractorLeft->mInstanceMap = dilatedMask; // Pre-filter features in ORB quadtree
             auto t_dilate_end = std::chrono::steady_clock::now();
@@ -1735,9 +1754,47 @@ namespace ORB_SLAM3
         // The precise current mask is passed down for the Fine Geometric Checking
         mCurrentFrame.mInstanceMap = currentMask.clone();
 
+        // [V2] Post-Join current-frame semantic hard-purge BEFORE Track()
+        static bool sPostJoinPurge = []() {
+            if (const char* env_p = std::getenv("SLAM_POST_JOIN_PURGE")) {
+                return std::atoi(env_p) != 0;
+            }
+            return true;
+        }();
+        static bool sV2CfgLogged = false;
+        if (!sV2CfgLogged) {
+            cout << "[Config] GeomV2: " << (bUseGeomV2 ? "ENABLED" : "DISABLED")
+                 << ", PostJoinPurge: " << (sPostJoinPurge ? "ENABLED" : "DISABLED") << endl;
+            sV2CfgLogged = true;
+        }
+        mLastSemPurged = 0;
+        if (sPostJoinPurge && !currentMask.empty()) {
+            const int rows = currentMask.rows;
+            const int cols = currentMask.cols;
+            const bool hasDyn = ((int)mCurrentFrame.mvbDynamic.size() == mCurrentFrame.N);
+            const bool hasOut = ((int)mCurrentFrame.mvbOutlier.size() == mCurrentFrame.N);
+            const bool hasDepth = ((int)mCurrentFrame.mvDepth.size() == mCurrentFrame.N);
+            const bool hasRight = ((int)mCurrentFrame.mvuRight.size() == mCurrentFrame.N);
+            for (int i = 0; i < mCurrentFrame.N; i++) {
+                int u = cvRound(mCurrentFrame.mvKeys[i].pt.x);
+                int v = cvRound(mCurrentFrame.mvKeys[i].pt.y);
+                if (u >= 0 && u < cols && v >= 0 && v < rows) {
+                    if (currentMask.at<uchar>(v, u) == 255) {
+                        if (hasDyn) mCurrentFrame.mvbDynamic[i] = true;
+                        if (hasOut) mCurrentFrame.mvbOutlier[i] = true;
+                        if (hasDepth) mCurrentFrame.mvDepth[i] = -1.0f;
+                        if (hasRight) mCurrentFrame.mvuRight[i] = -1.0f;
+                        mLastSemPurged++;
+                    }
+                }
+            }
+        }
+
         // ==========================================
         // 模块 3. 测量 Tracking 位姿求解耗时
         // ==========================================
+        mLastGeomCheckMs = 0.0;
+        mLastGeomPurged = 0;
         auto t4 = std::chrono::steady_clock::now();
         Track();
         auto t5 = std::chrono::steady_clock::now();
@@ -1746,50 +1803,51 @@ namespace ORB_SLAM3
         // ==========================================
         // 模块 4. 测量动态几何校验耗时
         // ==========================================
-        auto t6 = std::chrono::steady_clock::now();
-        if(mState == OK && mbEnableDynamicRemoval && mpAtlas->GetAllKeyFrames().size() > 1) { 
-            // Acquire Map Update Lock to prevent race condition / crash with LocalBundleAdjustment
-            Map* pCurrentMap = mpAtlas->GetCurrentMap();
-            unique_lock<mutex> mapLock(pCurrentMap->mMutexMapUpdate);
+        double time_geom_check = 0.0;
+        if (bUseGeomV2) {
+            time_geom_check = mLastGeomCheckMs;
+            time_track = std::max(0.0, time_track - time_geom_check);
+        } else {
+            auto t6 = std::chrono::steady_clock::now();
+            if(mState == OK && mbEnableDynamicRemoval && mpAtlas->GetAllKeyFrames().size() > 1) {
+                Map* pCurrentMap = mpAtlas->GetCurrentMap();
+                unique_lock<mutex> mapLock(pCurrentMap->mMutexMapUpdate);
 
-            std::map<uchar, std::vector<int>> instanceFeatureMapping;
-            for(int i = 0; i < mCurrentFrame.N; i++) {
-                int u_f = cvRound(mCurrentFrame.mvKeysUn[i].pt.x);
-                int v_f = cvRound(mCurrentFrame.mvKeysUn[i].pt.y);
-                if(u_f >= 0 && u_f < mCurrentFrame.mInstanceMap.cols && v_f >= 0 && v_f < mCurrentFrame.mInstanceMap.rows) {
-                    uchar id = mCurrentFrame.mInstanceMap.at<uchar>(v_f, u_f);
-                    if(id > 0 && id < 255) { 
-                        instanceFeatureMapping[id].push_back(i);
-                    }
-                }
-            }
-
-            for(auto const& [id, featureIndices] : instanceFeatureMapping) {
-                std::vector<int> dynamicIndices;
-                bool isDynamic = CheckInstanceDynamic(mCurrentFrame, id, dynamicIndices);
-                if(isDynamic) mMoveConfirmCnt[id]++; else mMoveConfirmCnt[id] = 0;
-
-                if(mMoveConfirmCnt[id] >= 2) {
-                    for(int idx : featureIndices) {
-                        mCurrentFrame.mvbOutlier[idx] = true;
-                        mCurrentFrame.mvbDynamic[idx] = true;
-                        if(mCurrentFrame.mvpMapPoints[idx]) {
-                            // [CRITICAL FIX]: Avoid calling SetBadFlag() directly in Tracking thread to prevent
-                            // race conditions / Segmentation faults with LocalBundleAdjustment in mapping thread.
-                            // Simply disassociating the point from current frame is highly effective; culling
-                            // thread in LocalMapping will safely cull it later due to low stable observations.
-                            mCurrentFrame.mvpMapPoints[idx] = static_cast<MapPoint*>(NULL);
+                std::map<uchar, std::vector<int>> instanceFeatureMapping;
+                for(int i = 0; i < mCurrentFrame.N; i++) {
+                    int u_f = cvRound(mCurrentFrame.mvKeysUn[i].pt.x);
+                    int v_f = cvRound(mCurrentFrame.mvKeysUn[i].pt.y);
+                    if(u_f >= 0 && u_f < mCurrentFrame.mInstanceMap.cols && v_f >= 0 && v_f < mCurrentFrame.mInstanceMap.rows) {
+                        uchar id = mCurrentFrame.mInstanceMap.at<uchar>(v_f, u_f);
+                        if(id > 0 && id < 255) {
+                            instanceFeatureMapping[id].push_back(i);
                         }
                     }
                 }
+
+                for(auto const& [id, featureIndices] : instanceFeatureMapping) {
+                    std::vector<int> dynamicIndices;
+                    bool isDynamic = CheckInstanceDynamic(mCurrentFrame, id, dynamicIndices);
+                    if(isDynamic) mMoveConfirmCnt[id]++; else mMoveConfirmCnt[id] = 0;
+
+                    if(mMoveConfirmCnt[id] >= 2) {
+                        for(int idx : featureIndices) {
+                            mCurrentFrame.mvbOutlier[idx] = true;
+                            mCurrentFrame.mvbDynamic[idx] = true;
+                            if(mCurrentFrame.mvpMapPoints[idx]) {
+                                mCurrentFrame.mvpMapPoints[idx] = static_cast<MapPoint*>(NULL);
+                            }
+                        }
+                    }
+                }
+                for(auto it = mMoveConfirmCnt.begin(); it != mMoveConfirmCnt.end(); ) {
+                    if(instanceFeatureMapping.find((uchar)it->first) == instanceFeatureMapping.end()) it = mMoveConfirmCnt.erase(it);
+                    else ++it;
+                }
             }
-            for(auto it = mMoveConfirmCnt.begin(); it != mMoveConfirmCnt.end(); ) {
-                if(instanceFeatureMapping.find((uchar)it->first) == instanceFeatureMapping.end()) it = mMoveConfirmCnt.erase(it);
-                else ++it;
-            }
+            auto t7 = std::chrono::steady_clock::now();
+            time_geom_check = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t7 - t6).count();
         }
-        auto t7 = std::chrono::steady_clock::now();
-        double time_geom_check = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t7 - t6).count();
         // =============== 打印单帧模块耗时分析 ===============
         if(mbEnableTimingStats) {
             cout << "[Timing ms] YOLO: " << time_yolo 
@@ -1820,9 +1878,16 @@ namespace ORB_SLAM3
             }
         }
         vnExtractedORB.push_back(nExtracted);
-        vnRetainedORB.push_back(nExtracted - nGeomRem);
-        vnTrackedInliers.push_back(nTrackedInl);
-        vnGeomRemoved.push_back(nGeomRem);
+        vnSemPurged.push_back(mLastSemPurged);
+        if (bUseGeomV2) {
+            vnRetainedORB.push_back(std::max(0, nExtracted - mLastSemPurged - mLastGeomPurged));
+            vnTrackedInliers.push_back(nTrackedInl);
+            vnGeomRemoved.push_back(mLastGeomPurged);
+        } else {
+            vnRetainedORB.push_back(nExtracted - nGeomRem);
+            vnTrackedInliers.push_back(nTrackedInl);
+            vnGeomRemoved.push_back(nGeomRem);
+        }
 
         mpDetector->mmDetectMap.clear();
         mpDetector->mask.release();
@@ -2353,6 +2418,15 @@ namespace ORB_SLAM3
             if (bOK)
             {
                 mState = OK;
+                static bool sGeomV2InTrack = []() {
+                    if (const char* env_v2 = std::getenv("SLAM_GEOM_V2")) {
+                        return std::atoi(env_v2) != 0;
+                    }
+                    return true;
+                }();
+                if (sGeomV2InTrack && mbEnableDynamicRemoval && mpAtlas->GetAllKeyFrames().size() > 1) {
+                    RunGeometricConsistencyCheck();
+                }
             }
             else if (mState == OK)
             {
@@ -2954,6 +3028,15 @@ namespace ORB_SLAM3
 
         // mCurrentFrame.PrintPointDistribution();
 
+        // [V2] Strip post-join semantic dynamic points before PoseOptimization
+        if ((int)mCurrentFrame.mvbDynamic.size() == mCurrentFrame.N) {
+            for (int i = 0; i < mCurrentFrame.N; i++) {
+                if (mCurrentFrame.mvbDynamic[i]) {
+                    mCurrentFrame.mvpMapPoints[i] = static_cast<MapPoint *>(NULL);
+                    mCurrentFrame.mvbOutlier[i] = true;
+                }
+            }
+        }
         // cout << " TrackReferenceKeyFrame mLastFrame.mTcw:  " << mLastFrame.mTcw << endl;
         Optimizer::PoseOptimization(&mCurrentFrame);
 
@@ -3117,6 +3200,15 @@ namespace ORB_SLAM3
                 return false;
         }
 
+        // [V2] Strip post-join semantic dynamic points before PoseOptimization
+        if ((int)mCurrentFrame.mvbDynamic.size() == mCurrentFrame.N) {
+            for (int i = 0; i < mCurrentFrame.N; i++) {
+                if (mCurrentFrame.mvbDynamic[i]) {
+                    mCurrentFrame.mvpMapPoints[i] = static_cast<MapPoint *>(NULL);
+                    mCurrentFrame.mvbOutlier[i] = true;
+                }
+            }
+        }
         // Optimize frame pose with all matches
         Optimizer::PoseOptimization(&mCurrentFrame);
 
@@ -3182,6 +3274,15 @@ namespace ORB_SLAM3
                     aux2++;
             }
 
+        // [V2] Strip post-join semantic / geom dynamic points before PoseOptimization
+        if ((int)mCurrentFrame.mvbDynamic.size() == mCurrentFrame.N) {
+            for (int i = 0; i < mCurrentFrame.N; i++) {
+                if (mCurrentFrame.mvbDynamic[i]) {
+                    mCurrentFrame.mvpMapPoints[i] = static_cast<MapPoint *>(NULL);
+                    mCurrentFrame.mvbOutlier[i] = true;
+                }
+            }
+        }
         int inliers;
         if (!mpAtlas->isImuInitialized())
             Optimizer::PoseOptimization(&mCurrentFrame);
@@ -3476,6 +3577,8 @@ namespace ORB_SLAM3
             vDepthIdx.reserve(mCurrentFrame.N);
             for (int i = 0; i < N; i++)
             {
+                if (i < (int)mCurrentFrame.mvbDynamic.size() && mCurrentFrame.mvbDynamic[i])
+                    continue;
                 float z = mCurrentFrame.mvDepth[i];
                 if (z > 0)
                 {
@@ -4544,48 +4647,381 @@ namespace ORB_SLAM3
     }
 #endif
 
+    void Tracking::RunGeometricConsistencyCheck() {
+        auto tg0 = std::chrono::steady_clock::now();
+        mGeomDynamicMask = cv::Mat();
+        mLastGeomPurged = 0;
+        if (mCurrentFrame.mInstanceMap.empty()) {
+            mLastGeomCheckMs = 0.0;
+            return;
+        }
+        static float sEpiTh = []() {
+            float v = 3.5f;
+            if (const char* env_e = std::getenv("SLAM_EPIPOLAR_DIST_TH")) {
+                float parsed = static_cast<float>(std::atof(env_e));
+                if (parsed > 0.0f) v = parsed;
+            }
+            return v;
+        }();
+        static float sVoteTh = []() {
+            float v = 0.3f;
+            if (const char* env_v = std::getenv("SLAM_VOTE_RATIO_TH")) {
+                float parsed = static_cast<float>(std::atof(env_v));
+                if (parsed >= 0.0f && parsed <= 1.0f) v = parsed;
+            }
+            return v;
+        }();
+        static bool sV2GeomLogged = false;
+        if (!sV2GeomLogged) {
+            cout << "[Config] Dynamic GeomCheck: epipolar_dist_th=" << sEpiTh
+                 << ", vote_ratio_th=" << sVoteTh << " (V2)" << endl;
+            sV2GeomLogged = true;
+        }
+        // Preserve Config B (geometry check completely disabled)
+        if (sVoteTh >= 0.99f || sEpiTh >= 1e4f) {
+            mLastGeomCheckMs = 0.0;
+            return;
+        }
+
+        const int rows = mCurrentFrame.mInstanceMap.rows;
+        const int cols = mCurrentFrame.mInstanceMap.cols;
+        mGeomDynamicMask = cv::Mat::zeros(rows, cols, CV_8UC1);
+
+        // Note: Track() already holds pCurrentMap->mMutexMapUpdate.
+        Map* pCurrentMap = mpAtlas->GetCurrentMap();
+        (void)pCurrentMap;
+
+        KeyFrame* pRefKF = mCurrentFrame.mpReferenceKF;
+        Sophus::SE3f Tcw = mCurrentFrame.GetPose();
+        Eigen::Matrix3f K_c = mCurrentFrame.mK_;
+        const float fx = K_c(0, 0), fy = K_c(1, 1), cx = K_c(0, 2), cy = K_c(1, 2);
+
+        bool hasRef = (pRefKF != nullptr);
+        float baseline = 0.0f;
+        Eigen::Matrix3f F21 = Eigen::Matrix3f::Zero();
+        if (hasRef) {
+            Sophus::SE3f Trw = pRefKF->GetPose();
+            Sophus::SE3f Tcr = Tcw * Trw.inverse();
+            Eigen::Matrix3f Rcr = Tcr.rotationMatrix();
+            Eigen::Vector3f tcr = Tcr.translation();
+            baseline = tcr.norm();
+            if (baseline > 0.05f) {
+                Eigen::Matrix3f E = Sophus::SO3f::hat(tcr) * Rcr;
+                Eigen::Matrix3f K_r;
+                K_r << pRefKF->fx, 0, pRefKF->cx,
+                       0, pRefKF->fy, pRefKF->cy,
+                       0, 0, 1;
+                F21 = K_c.inverse().transpose() * E * K_r.inverse();
+            }
+        }
+        const float epiSqTh = sEpiTh * sEpiTh;
+        const bool hasDyn = ((int)mCurrentFrame.mvbDynamic.size() == mCurrentFrame.N);
+        const bool hasOut = ((int)mCurrentFrame.mvbOutlier.size() == mCurrentFrame.N);
+        const bool hasDepth = ((int)mCurrentFrame.mvDepth.size() == mCurrentFrame.N);
+        const bool hasRight = ((int)mCurrentFrame.mvuRight.size() == mCurrentFrame.N);
+
+        auto evalPointResidual = [&](int i, bool& outInconsistent) -> bool {
+            MapPoint* pMP = mCurrentFrame.mvpMapPoints[i];
+            if (!pMP || pMP->isBad()) return false;
+            bool checked = false;
+            outInconsistent = false;
+
+            float z = hasDepth ? mCurrentFrame.mvDepth[i] : -1.0f;
+            bool zValid = (z > 0.2f && z < 5.0f);
+            float e3d = 0.0f;
+            float eReproj = 0.0f;
+            float zDiff = 0.0f;
+            float tau3d = 0.08f;
+            if (zValid) {
+                Eigen::Vector3f Xw = pMP->GetWorldPos();
+                Eigen::Vector3f Xpred = Tcw * Xw;
+                if (Xpred.z() > 0.1f) {
+                    const cv::Point2f& pt = mCurrentFrame.mvKeysUn[i].pt;
+                    float uProj = fx * Xpred.x() / Xpred.z() + cx;
+                    float vProj = fy * Xpred.y() / Xpred.z() + cy;
+                    eReproj = std::hypot(pt.x - uProj, pt.y - vProj);
+                    Eigen::Vector3f Xobs((pt.x - cx) * z / fx, (pt.y - cy) * z / fy, z);
+                    e3d = (Xobs - Xpred).norm();
+                    zDiff = std::fabs(z - Xpred.z());
+                    tau3d = std::max(0.08f, 0.03f * z * z);
+                    checked = true;
+                }
+            }
+
+            bool hasEpi = false;
+            float dSq = 0.0f;
+            if (hasRef && baseline > 0.05f) {
+                int idx_ref = std::get<0>(pMP->GetIndexInKeyFrame(pRefKF));
+                if (idx_ref >= 0) {
+                    bool refOk = true;
+                    if (!pRefKF->mInstanceMap.empty()) {
+                        int ur = cvRound(pRefKF->mvKeys[idx_ref].pt.x);
+                        int vr = cvRound(pRefKF->mvKeys[idx_ref].pt.y);
+                        if (ur >= 0 && vr >= 0 && ur < pRefKF->mInstanceMap.cols && vr < pRefKF->mInstanceMap.rows) {
+                            uchar id_ref = pRefKF->mInstanceMap.at<uchar>(vr, ur);
+                            // Fix Static Reference Guard: skip prior dynamic (255) or confirmed moving instances
+                            if (id_ref == 255 || (id_ref > 0 && mMoveConfirmCnt.count(id_ref) && mMoveConfirmCnt[id_ref] >= 2)) {
+                                refOk = false;
+                            }
+                        } else {
+                            refOk = false;
+                        }
+                    }
+                    if (refOk) {
+                        const cv::Point2f& pt_ref = pRefKF->mvKeysUn[idx_ref].pt;
+                        const cv::Point2f& pt_curr = mCurrentFrame.mvKeysUn[i].pt;
+                        float a = F21(0, 0) * pt_ref.x + F21(0, 1) * pt_ref.y + F21(0, 2);
+                        float b = F21(1, 0) * pt_ref.x + F21(1, 1) * pt_ref.y + F21(1, 2);
+                        float c = F21(2, 0) * pt_ref.x + F21(2, 1) * pt_ref.y + F21(2, 2);
+                        float den = a * a + b * b;
+                        if (den > 1e-6f) {
+                            float num = a * pt_curr.x + b * pt_curr.y + c;
+                            dSq = (num * num) / den;
+                            hasEpi = true;
+                            checked = true;
+                        }
+                    }
+                }
+            }
+
+            if (!checked) return false;
+            if ((zValid && e3d > tau3d && eReproj > 3.0f) ||
+                (zValid && e3d > 1.5f * tau3d && zDiff > 0.08f) ||
+                (hasEpi && baseline > 0.05f && dSq > epiSqTh && (!zValid || e3d > 0.06f))) {
+                outInconsistent = true;
+            }
+            return true;
+        };
+
+        // ---- Track A: Semi-dynamic instances (ID 1..249) ----
+        std::map<uchar, std::vector<int>> instanceFeatureMapping;
+        for (int i = 0; i < mCurrentFrame.N; i++) {
+            if (hasDyn && mCurrentFrame.mvbDynamic[i]) continue;
+            int u = cvRound(mCurrentFrame.mvKeys[i].pt.x);
+            int v = cvRound(mCurrentFrame.mvKeys[i].pt.y);
+            if (u >= 0 && u < cols && v >= 0 && v < rows) {
+                uchar id = mCurrentFrame.mInstanceMap.at<uchar>(v, u);
+                if (id > 0 && id < 255) {
+                    instanceFeatureMapping[id].push_back(i);
+                }
+            }
+        }
+
+        int nInliersPurged = 0;
+        auto purgeIndex = [&](int idx) {
+            if (mCurrentFrame.mvpMapPoints[idx]) {
+                if (hasOut && !mCurrentFrame.mvbOutlier[idx]) nInliersPurged++;
+                mCurrentFrame.mvpMapPoints[idx] = static_cast<MapPoint*>(NULL);
+            }
+            if (hasOut) mCurrentFrame.mvbOutlier[idx] = true;
+            if (hasDyn) mCurrentFrame.mvbDynamic[idx] = true;
+            if (hasDepth) mCurrentFrame.mvDepth[idx] = -1.0f;
+            if (hasRight) mCurrentFrame.mvuRight[idx] = -1.0f;
+            mLastGeomPurged++;
+        };
+
+        for (auto const& [id, featureIndices] : instanceFeatureMapping) {
+            int checks = 0, votes = 0;
+            for (int idx : featureIndices) {
+                bool inc = false;
+                if (evalPointResidual(idx, inc)) {
+                    checks++;
+                    if (inc) votes++;
+                }
+            }
+            bool isDynamic = (checks >= 3 && (float)votes / checks > sVoteTh);
+            if (isDynamic) mMoveConfirmCnt[id]++; else mMoveConfirmCnt[id] = 0;
+            if (mMoveConfirmCnt[id] >= 2) {
+                for (int idx : featureIndices) {
+                    purgeIndex(idx);
+                    cv::circle(mGeomDynamicMask, mCurrentFrame.mvKeys[idx].pt, 16, cv::Scalar(255), -1);
+                }
+            }
+        }
+        for (auto it = mMoveConfirmCnt.begin(); it != mMoveConfirmCnt.end(); ) {
+            if (instanceFeatureMapping.find((uchar)it->first) == instanceFeatureMapping.end()) it = mMoveConfirmCnt.erase(it);
+            else ++it;
+        }
+
+        // ---- Track B: Class-agnostic non-prior moving clusters (ID == 0) ----
+        const int GRID_X = 8, GRID_Y = 6;
+        const int cellW = std::max(1, (cols + GRID_X - 1) / GRID_X);
+        const int cellH = std::max(1, (rows + GRID_Y - 1) / GRID_Y);
+        int cellChecks[GRID_X * GRID_Y] = {0};
+        int cellVotes[GRID_X * GRID_Y] = {0};
+        std::vector<float> cellVoteDepths[GRID_X * GRID_Y];
+        std::vector<std::pair<cv::Point2f, float>> triggeredSeeds;
+        bool cellTriggered[GRID_X * GRID_Y] = {false};
+        float cellZMed[GRID_X * GRID_Y] = {0.0f};
+
+        for (int i = 0; i < mCurrentFrame.N; i++) {
+            if (hasDyn && mCurrentFrame.mvbDynamic[i]) continue;
+            float z = hasDepth ? mCurrentFrame.mvDepth[i] : -1.0f;
+            if (!(z > 0.2f && z < 5.0f)) continue;
+            int u = cvRound(mCurrentFrame.mvKeys[i].pt.x);
+            int v = cvRound(mCurrentFrame.mvKeys[i].pt.y);
+            if (u < 0 || u >= cols || v < 0 || v >= rows) continue;
+            if (mCurrentFrame.mInstanceMap.at<uchar>(v, u) != 0) continue;
+            if (!mCurrentFrame.mvpMapPoints[i] || mCurrentFrame.mvpMapPoints[i]->isBad()) continue;
+
+            bool inc = false;
+            if (evalPointResidual(i, inc)) {
+                int gx = std::min(GRID_X - 1, u / cellW);
+                int gy = std::min(GRID_Y - 1, v / cellH);
+                int cid = gy * GRID_X + gx;
+                cellChecks[cid]++;
+                if (inc) {
+                    cellVotes[cid]++;
+                    cellVoteDepths[cid].push_back(z);
+                }
+            }
+        }
+
+        bool anyTriggered = false;
+        for (int cid = 0; cid < GRID_X * GRID_Y; cid++) {
+            if (cellChecks[cid] >= 3 && cellVotes[cid] >= 2 && (float)cellVotes[cid] / cellChecks[cid] > sVoteTh) {
+                cellTriggered[cid] = true;
+                anyTriggered = true;
+                auto& ds = cellVoteDepths[cid];
+                std::nth_element(ds.begin(), ds.begin() + ds.size() / 2, ds.end());
+                cellZMed[cid] = ds[ds.size() / 2];
+            }
+        }
+
+        if (anyTriggered) {
+            // Collect exact dynamic-vote seed pixels
+            for (int i = 0; i < mCurrentFrame.N; i++) {
+                if (hasDyn && mCurrentFrame.mvbDynamic[i]) continue;
+                float z = hasDepth ? mCurrentFrame.mvDepth[i] : -1.0f;
+                if (!(z > 0.2f && z < 5.0f)) continue;
+                int u = cvRound(mCurrentFrame.mvKeys[i].pt.x);
+                int v = cvRound(mCurrentFrame.mvKeys[i].pt.y);
+                if (u < 0 || u >= cols || v < 0 || v >= rows) continue;
+                int cid = std::min(GRID_Y - 1, v / cellH) * GRID_X + std::min(GRID_X - 1, u / cellW);
+                if (!cellTriggered[cid]) continue;
+                if (mCurrentFrame.mInstanceMap.at<uchar>(v, u) != 0) continue;
+                bool inc = false;
+                if (evalPointResidual(i, inc) && inc) {
+                    triggeredSeeds.emplace_back(mCurrentFrame.mvKeys[i].pt, cellZMed[cid]);
+                }
+            }
+
+            std::vector<int> candIndices;
+            candIndices.reserve(128);
+            int curStaticInliers = 0;
+            for (int i = 0; i < mCurrentFrame.N; i++) {
+                if (hasDyn && mCurrentFrame.mvbDynamic[i]) continue;
+                if (mCurrentFrame.mvpMapPoints[i] && (!hasOut || !mCurrentFrame.mvbOutlier[i])) {
+                    curStaticInliers++;
+                }
+                int u = cvRound(mCurrentFrame.mvKeys[i].pt.x);
+                int v = cvRound(mCurrentFrame.mvKeys[i].pt.y);
+                if (u < 0 || u >= cols || v < 0 || v >= rows) continue;
+                if (mCurrentFrame.mInstanceMap.at<uchar>(v, u) != 0) continue;
+                float zj = hasDepth ? mCurrentFrame.mvDepth[i] : -1.0f;
+                if (!(zj > 0.2f && zj < 5.0f)) continue;
+
+                int cid = std::min(GRID_Y - 1, v / cellH) * GRID_X + std::min(GRID_X - 1, u / cellW);
+                bool match = false;
+                if (cellTriggered[cid] && std::fabs(zj - cellZMed[cid]) < 0.25f) {
+                    match = true;
+                } else {
+                    const cv::Point2f& pt = mCurrentFrame.mvKeys[i].pt;
+                    for (const auto& sd : triggeredSeeds) {
+                        float dx = pt.x - sd.first.x;
+                        float dy = pt.y - sd.first.y;
+                        if (dx * dx + dy * dy <= 45.0f * 45.0f && std::fabs(zj - sd.second) < 0.25f) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (match) candIndices.push_back(i);
+            }
+
+            int remInliers = curStaticInliers;
+            for (int idx : candIndices) {
+                if (mCurrentFrame.mvpMapPoints[idx] && (!hasOut || !mCurrentFrame.mvbOutlier[idx])) {
+                    remInliers--;
+                }
+            }
+            if (!candIndices.empty() && remInliers >= 40) {
+                for (int idx : candIndices) {
+                    purgeIndex(idx);
+                    cv::circle(mGeomDynamicMask, mCurrentFrame.mvKeys[idx].pt, 28, cv::Scalar(255), -1);
+                }
+            }
+        }
+
+        // ---- In-Track Re-Optimization ----
+        int nValidMatches = 0;
+        for (int i = 0; i < mCurrentFrame.N; i++) {
+            if (mCurrentFrame.mvpMapPoints[i] && (!hasDyn || !mCurrentFrame.mvbDynamic[i])) {
+                nValidMatches++;
+            }
+        }
+        if (nInliersPurged >= 3 && nValidMatches >= 30 && !mpAtlas->isImuInitialized()) {
+            Optimizer::PoseOptimization(&mCurrentFrame);
+            int newInl = 0;
+            for (int i = 0; i < mCurrentFrame.N; i++) {
+                if (mCurrentFrame.mvpMapPoints[i] && (!hasOut || !mCurrentFrame.mvbOutlier[i]) && (!hasDyn || !mCurrentFrame.mvbDynamic[i])) {
+                    if (!mbOnlyTracking) {
+                        if (mCurrentFrame.mvpMapPoints[i]->Observations() > 0) newInl++;
+                    } else {
+                        newInl++;
+                    }
+                }
+            }
+            mnMatchesInliers = newInl;
+            if (mpLocalMapper) mpLocalMapper->mnMatchesInliers = newInl;
+        }
+
+        auto tg1 = std::chrono::steady_clock::now();
+        mLastGeomCheckMs = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(tg1 - tg0).count();
+    }
+
     // 检查当前帧是否被严重遮挡
     bool Tracking::IsFrameOccluded(Frame &frame) {
-        // 如果没有实例映射，无法判断遮挡
         if (frame.mInstanceMap.empty()) {
             return false;
         }
-        
+        static float sOccTh = []() {
+            float v = 0.65f;
+            if (const char* env_o = std::getenv("SLAM_OCCLUSION_TH")) {
+                float parsed = static_cast<float>(std::atof(env_o));
+                if (parsed > 0.0f && parsed <= 1.0f) v = parsed;
+            }
+            return v;
+        }();
+        static bool sOccLogged = false;
+        if (!sOccLogged) {
+            cout << "[Config] Occlusion KF Guard threshold: " << sOccTh << endl;
+            sOccLogged = true;
+        }
+
         int totalPixels = frame.mInstanceMap.rows * frame.mInstanceMap.cols;
         if (totalPixels == 0) return false;
-        
+
         int dynamicPixels = 0;
-        
-        // 统计动态区域（人体，ID=255或其他特定的动态ID）
-        // 这里我们假设ID=255是绝对动态物体（例如人）
-        // 为了提高效率，我们可以使用OpenCV的countNonZero或者特定的统计方法
-        // 但为了简单和兼容性，我们直接遍历或者采样
-        
-        // 使用采样统计以提高速度
-        int step = 5; // 每5个像素采样一次
+        int step = 5;
         int sampleCount = 0;
-        
         for (int v = 0; v < frame.mInstanceMap.rows; v += step) {
             for (int u = 0; u < frame.mInstanceMap.cols; u += step) {
                 sampleCount++;
                 uchar id = frame.mInstanceMap.at<uchar>(v, u);
-                if (id == 255) {  // 绝对动态物体（人）
+                if (id == 255) {
                     dynamicPixels++;
                 }
             }
         }
-        
         if (sampleCount == 0) return false;
-        
-        // 如果动态区域超过30%，认为被严重遮挡
+
         float occlusionRatio = (float)dynamicPixels / sampleCount;
-        
-        if (occlusionRatio > 0.3f) {
-            std::cout << "[Occlusion] Frame heavily occluded: " 
-                      << (occlusionRatio * 100) << "%" << std::endl;
+        if (occlusionRatio > sOccTh || (occlusionRatio > 0.50f && mnMatchesInliers < 60)) {
+            std::cout << "[Occlusion] Frame heavily occluded: "
+                      << (occlusionRatio * 100) << "% (inliers=" << mnMatchesInliers << ")" << std::endl;
             return true;
         }
-        
         return false;
     }
 

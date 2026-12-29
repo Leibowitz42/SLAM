@@ -188,6 +188,11 @@ public:
     bool mbEnableDynamicRemoval; // Flag to enable/disable dynamic object removal
     bool mbEnableTimingStats;    // Flag to enable/disable tracking time output
     bool CheckInstanceDynamic(Frame &CurrentFrame, int InstanceID, std::vector<int>& outDynamicIndices);
+    void RunGeometricConsistencyCheck();
+    cv::Mat mGeomDynamicMask;
+    double mLastGeomCheckMs = 0.0;
+    int mLastSemPurged = 0;
+    int mLastGeomPurged = 0;
 
 
 
@@ -216,6 +221,7 @@ public:
     vector<double> vdORB_ms;
     vector<double> vdPoseTrack_ms;
     vector<double> vdGeomCheck_ms;
+    vector<int> vnSemPurged;
     vector<double> vdTotal_ms;
     vector<double> vdYoloPure_ms;
     vector<double> vdSyncWait_ms;
