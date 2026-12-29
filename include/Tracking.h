@@ -190,6 +190,7 @@ public:
     bool CheckInstanceDynamic(Frame &CurrentFrame, int InstanceID, std::vector<int>& outDynamicIndices);
     void RunGeometricConsistencyCheck();
     cv::Mat mGeomDynamicMask;
+    int mPrevCellConfirm[48] = {0};
     double mLastGeomCheckMs = 0.0;
     int mLastSemPurged = 0;
     int mLastGeomPurged = 0;

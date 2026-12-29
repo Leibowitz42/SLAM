@@ -1684,7 +1684,7 @@ namespace ORB_SLAM3
             }
             if (bHasGeomMask) {
                 cv::Mat geomDil;
-                cv::dilate(mGeomDynamicMask, geomDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(15, 15)));
+                cv::dilate(mGeomDynamicMask, geomDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
                 if (dilatedMask.empty()) {
                     dilatedMask = geomDil;
                 } else if (geomDil.size() == dilatedMask.size()) {
@@ -4652,6 +4652,7 @@ namespace ORB_SLAM3
         mGeomDynamicMask = cv::Mat();
         mLastGeomPurged = 0;
         if (mCurrentFrame.mInstanceMap.empty()) {
+            std::fill(std::begin(mPrevCellConfirm), std::end(mPrevCellConfirm), 0);
             mLastGeomCheckMs = 0.0;
             return;
         }
@@ -4674,11 +4675,12 @@ namespace ORB_SLAM3
         static bool sV2GeomLogged = false;
         if (!sV2GeomLogged) {
             cout << "[Config] Dynamic GeomCheck: epipolar_dist_th=" << sEpiTh
-                 << ", vote_ratio_th=" << sVoteTh << " (V2)" << endl;
+                 << ", vote_ratio_th=" << sVoteTh << " (V2.1)" << endl;
             sV2GeomLogged = true;
         }
         // Preserve Config B (geometry check completely disabled)
         if (sVoteTh >= 0.99f || sEpiTh >= 1e4f) {
+            std::fill(std::begin(mPrevCellConfirm), std::end(mPrevCellConfirm), 0);
             mLastGeomCheckMs = 0.0;
             return;
         }
@@ -4793,6 +4795,36 @@ namespace ORB_SLAM3
             return true;
         };
 
+        // Stricter residual check dedicated to Track B (non-prior ID == 0)
+        // Drops the weak 0.06 m epipolar fallback to avoid over-pruning during rapid panning.
+        auto evalNonPriorResidual = [&](int i, bool& outInconsistent) -> bool {
+            MapPoint* pMP = mCurrentFrame.mvpMapPoints[i];
+            if (!pMP || pMP->isBad()) return false;
+            outInconsistent = false;
+
+            float z = hasDepth ? mCurrentFrame.mvDepth[i] : -1.0f;
+            if (!(z > 0.2f && z < 4.5f)) return false;
+
+            Eigen::Vector3f Xw = pMP->GetWorldPos();
+            Eigen::Vector3f Xpred = Tcw * Xw;
+            if (!(Xpred.z() > 0.1f)) return false;
+
+            const cv::Point2f& pt = mCurrentFrame.mvKeysUn[i].pt;
+            float uProj = fx * Xpred.x() / Xpred.z() + cx;
+            float vProj = fy * Xpred.y() / Xpred.z() + cy;
+            float eReproj = std::hypot(pt.x - uProj, pt.y - vProj);
+            Eigen::Vector3f Xobs((pt.x - cx) * z / fx, (pt.y - cy) * z / fy, z);
+            float e3d = (Xobs - Xpred).norm();
+            float zDiff = std::fabs(z - Xpred.z());
+            float tau3d_b = std::max(0.12f, 0.045f * z * z);
+
+            if ((e3d > tau3d_b && eReproj > 4.5f) ||
+                (e3d > 2.0f * tau3d_b && zDiff > 0.12f)) {
+                outInconsistent = true;
+            }
+            return true;
+        };
+
         // ---- Track A: Semi-dynamic instances (ID 1..249) ----
         std::map<uchar, std::vector<int>> instanceFeatureMapping;
         for (int i = 0; i < mCurrentFrame.N; i++) {
@@ -4843,7 +4875,7 @@ namespace ORB_SLAM3
             else ++it;
         }
 
-        // ---- Track B: Class-agnostic non-prior moving clusters (ID == 0) ----
+        // ---- Track B: Class-agnostic non-prior moving clusters (ID == 0, V2.1) ----
         const int GRID_X = 8, GRID_Y = 6;
         const int cellW = std::max(1, (cols + GRID_X - 1) / GRID_X);
         const int cellH = std::max(1, (rows + GRID_Y - 1) / GRID_Y);
@@ -4852,12 +4884,14 @@ namespace ORB_SLAM3
         std::vector<float> cellVoteDepths[GRID_X * GRID_Y];
         std::vector<std::pair<cv::Point2f, float>> triggeredSeeds;
         bool cellTriggered[GRID_X * GRID_Y] = {false};
+        int curCellConfirm[GRID_X * GRID_Y] = {0};
+        bool cellConfirmed[GRID_X * GRID_Y] = {false};
         float cellZMed[GRID_X * GRID_Y] = {0.0f};
 
         for (int i = 0; i < mCurrentFrame.N; i++) {
             if (hasDyn && mCurrentFrame.mvbDynamic[i]) continue;
             float z = hasDepth ? mCurrentFrame.mvDepth[i] : -1.0f;
-            if (!(z > 0.2f && z < 5.0f)) continue;
+            if (!(z > 0.2f && z < 4.5f)) continue;
             int u = cvRound(mCurrentFrame.mvKeys[i].pt.x);
             int v = cvRound(mCurrentFrame.mvKeys[i].pt.y);
             if (u < 0 || u >= cols || v < 0 || v >= rows) continue;
@@ -4865,7 +4899,7 @@ namespace ORB_SLAM3
             if (!mCurrentFrame.mvpMapPoints[i] || mCurrentFrame.mvpMapPoints[i]->isBad()) continue;
 
             bool inc = false;
-            if (evalPointResidual(i, inc)) {
+            if (evalNonPriorResidual(i, inc)) {
                 int gx = std::min(GRID_X - 1, u / cellW);
                 int gy = std::min(GRID_Y - 1, v / cellH);
                 int cid = gy * GRID_X + gx;
@@ -4877,31 +4911,55 @@ namespace ORB_SLAM3
             }
         }
 
-        bool anyTriggered = false;
         for (int cid = 0; cid < GRID_X * GRID_Y; cid++) {
-            if (cellChecks[cid] >= 3 && cellVotes[cid] >= 2 && (float)cellVotes[cid] / cellChecks[cid] > sVoteTh) {
+            if (cellChecks[cid] >= 4 && cellVotes[cid] >= 3 && (float)cellVotes[cid] / cellChecks[cid] > sVoteTh) {
                 cellTriggered[cid] = true;
-                anyTriggered = true;
                 auto& ds = cellVoteDepths[cid];
                 std::nth_element(ds.begin(), ds.begin() + ds.size() / 2, ds.end());
                 cellZMed[cid] = ds[ds.size() / 2];
             }
         }
 
-        if (anyTriggered) {
-            // Collect exact dynamic-vote seed pixels
+        // 2-frame temporal confirmation with 3x3 spatial neighbor carryover
+        bool anyConfirmed = false;
+        for (int gy = 0; gy < GRID_Y; gy++) {
+            for (int gx = 0; gx < GRID_X; gx++) {
+                int cid = gy * GRID_X + gx;
+                if (cellTriggered[cid]) {
+                    int maxPrev = 0;
+                    for (int dy = -1; dy <= 1; dy++) {
+                        int ny = gy + dy;
+                        if (ny < 0 || ny >= GRID_Y) continue;
+                        for (int dx = -1; dx <= 1; dx++) {
+                            int nx = gx + dx;
+                            if (nx < 0 || nx >= GRID_X) continue;
+                            maxPrev = std::max(maxPrev, mPrevCellConfirm[ny * GRID_X + nx]);
+                        }
+                    }
+                    curCellConfirm[cid] = maxPrev + 1;
+                    if (curCellConfirm[cid] >= 2) {
+                        cellConfirmed[cid] = true;
+                        anyConfirmed = true;
+                    }
+                }
+            }
+        }
+        std::copy(std::begin(curCellConfirm), std::end(curCellConfirm), std::begin(mPrevCellConfirm));
+
+        if (anyConfirmed) {
+            // Collect exact dynamic-vote seed pixels from temporally confirmed cells only
             for (int i = 0; i < mCurrentFrame.N; i++) {
                 if (hasDyn && mCurrentFrame.mvbDynamic[i]) continue;
                 float z = hasDepth ? mCurrentFrame.mvDepth[i] : -1.0f;
-                if (!(z > 0.2f && z < 5.0f)) continue;
+                if (!(z > 0.2f && z < 4.5f)) continue;
                 int u = cvRound(mCurrentFrame.mvKeys[i].pt.x);
                 int v = cvRound(mCurrentFrame.mvKeys[i].pt.y);
                 if (u < 0 || u >= cols || v < 0 || v >= rows) continue;
                 int cid = std::min(GRID_Y - 1, v / cellH) * GRID_X + std::min(GRID_X - 1, u / cellW);
-                if (!cellTriggered[cid]) continue;
+                if (!cellConfirmed[cid]) continue;
                 if (mCurrentFrame.mInstanceMap.at<uchar>(v, u) != 0) continue;
                 bool inc = false;
-                if (evalPointResidual(i, inc) && inc) {
+                if (evalNonPriorResidual(i, inc) && inc) {
                     triggeredSeeds.emplace_back(mCurrentFrame.mvKeys[i].pt, cellZMed[cid]);
                 }
             }
@@ -4919,18 +4977,18 @@ namespace ORB_SLAM3
                 if (u < 0 || u >= cols || v < 0 || v >= rows) continue;
                 if (mCurrentFrame.mInstanceMap.at<uchar>(v, u) != 0) continue;
                 float zj = hasDepth ? mCurrentFrame.mvDepth[i] : -1.0f;
-                if (!(zj > 0.2f && zj < 5.0f)) continue;
+                if (!(zj > 0.2f && zj < 4.5f)) continue;
 
                 int cid = std::min(GRID_Y - 1, v / cellH) * GRID_X + std::min(GRID_X - 1, u / cellW);
                 bool match = false;
-                if (cellTriggered[cid] && std::fabs(zj - cellZMed[cid]) < 0.25f) {
+                if (cellConfirmed[cid] && std::fabs(zj - cellZMed[cid]) < 0.20f) {
                     match = true;
                 } else {
                     const cv::Point2f& pt = mCurrentFrame.mvKeys[i].pt;
                     for (const auto& sd : triggeredSeeds) {
                         float dx = pt.x - sd.first.x;
                         float dy = pt.y - sd.first.y;
-                        if (dx * dx + dy * dy <= 45.0f * 45.0f && std::fabs(zj - sd.second) < 0.25f) {
+                        if (dx * dx + dy * dy <= 30.0f * 30.0f && std::fabs(zj - sd.second) < 0.20f) {
                             match = true;
                             break;
                         }
@@ -4945,10 +5003,15 @@ namespace ORB_SLAM3
                     remInliers--;
                 }
             }
-            if (!candIndices.empty() && remInliers >= 40) {
+            int purgedInliers = curStaticInliers - remInliers;
+            if (!candIndices.empty() && remInliers >= 100 &&
+                purgedInliers <= static_cast<int>(0.35f * curStaticInliers)) {
                 for (int idx : candIndices) {
                     purgeIndex(idx);
-                    cv::circle(mGeomDynamicMask, mCurrentFrame.mvKeys[idx].pt, 28, cv::Scalar(255), -1);
+                }
+                // Tighter feedback mask: mark confirmed dynamic-vote seed points only
+                for (const auto& sd : triggeredSeeds) {
+                    cv::circle(mGeomDynamicMask, sd.first, 14, cv::Scalar(255), -1);
                 }
             }
         }
