@@ -21,6 +21,12 @@
 
 #include <vector>
 #include <list>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <functional>
+#include <cstdint>
 #include <opencv2/opencv.hpp>
 
 
@@ -49,7 +55,7 @@ public:
     ORBextractor(int nfeatures, float scaleFactor, int nlevels,
                  int iniThFAST, int minThFAST);
 
-    ~ORBextractor(){}
+    ~ORBextractor();
 
     // Compute the ORB features and descriptors on an image.
     // ORB are dispersed on the image using an octree.
@@ -110,6 +116,34 @@ protected:
     std::vector<float> mvInvScaleFactor;    
     std::vector<float> mvLevelSigma2;
     std::vector<float> mvInvLevelSigma2;
+
+    // Fast mask-aware multi-threaded pyramid extraction
+    void InitThreadPool(int numThreads);
+    void StopThreadPool();
+    void ParallelForLevels(const std::function<void(int)>& fn);
+    void ProcessLevelFast(int level,
+                          const cv::Mat& dynIntegral,
+                          bool hasInstMap,
+                          std::vector<cv::KeyPoint>& outKeypoints,
+                          cv::Mat& outDescriptors);
+
+    std::vector<cv::Mat> mvBlurredPyramid;
+    std::vector<cv::Mat> mvLevelDescriptors;
+    cv::Mat mDynBinaryMask;
+    cv::Mat mDynIntegral;
+
+    bool mbFastOrb = true;
+    int mnOrbThreads = 1;
+    std::vector<std::thread> mvWorkers;
+    std::mutex mPoolMutex;
+    std::condition_variable mPoolCvWork;
+    std::condition_variable mPoolCvDone;
+    std::function<void(int)> mPoolTask;
+    std::atomic<int> mPoolNextIdx{0};
+    int mPoolNumTasks = 0;
+    int mPoolDoneThreads = 0;
+    uint64_t mPoolGeneration = 0;
+    bool mPoolStop = false;
 };
 
 } //namespace ORB_SLAM

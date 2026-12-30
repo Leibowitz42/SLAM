@@ -141,8 +141,11 @@ bool Yolov8SegTrt::ReadModel(const std::string& modelPath, bool isCuda, int cuda
         std::cerr << "cudaMalloc failed." << std::endl;
         return false;
     }
-    _output0Host = new float[_output0Size / sizeof(float)];
-    _output1Host = new float[_output1Size / sizeof(float)];
+    if (cudaMallocHost(reinterpret_cast<void**>(&_output0Host), _output0Size) != cudaSuccess ||
+        cudaMallocHost(reinterpret_cast<void**>(&_output1Host), _output1Size) != cudaSuccess) {
+        std::cerr << "cudaMallocHost failed." << std::endl;
+        return false;
+    }
 
     if (!context->setInputTensorAddress(inputName, _inputDevice) ||
         !context->setTensorAddress(output0Name, _output0Device) ||
@@ -206,11 +209,9 @@ bool Yolov8SegTrt::OnnxDetectGpu(cv::Mat& srcImg, std::vector<OutputParams>& out
 
     // EVOLUTION 2.0: True UMA Zero-Copy. The raw image writes its output directly into TensorRT's bindings buffer!
     // No D2D copy overhead. No memory controller congestion.
-    gpuPreprocessExecuteDirect(_gpuCtx, srcImg.data, srcImg.cols, srcImg.rows, (int)srcImg.step, 
-                               static_cast<float*>(_inputDevice));
-                               
-    // Sync the preprocessing stream strictly before enqueueing TRT graph on its own stream
-    cudaStreamSynchronize(static_cast<cudaStream_t>(_gpuCtx.stream));
+    // Single CUDA stream: enqueue fused preprocess directly ahead of TensorRT without mid-pipeline sync
+    gpuPreprocessExecuteDirect(_gpuCtx, srcImg.data, srcImg.cols, srcImg.rows, (int)srcImg.step,
+                               static_cast<float*>(_inputDevice), stream);
 
     nvinfer1::IExecutionContext* ctx = static_cast<nvinfer1::IExecutionContext*>(_context);
     if (!ctx->enqueueV3(stream)) return false;
@@ -247,19 +248,19 @@ bool Yolov8SegTrt::OnnxDetectGpu(cv::Mat& srcImg, std::vector<OutputParams>& out
     for (int r = 0; r < rows; ++r) {
         cv::Point classIdPoint;
         double max_class_score;
-        std::vector<float> temp_proto;
+        int proto_offset = 0;
         if (_isNmsEmbedded) {
             max_class_score = pdata[4];
             classIdPoint.x = static_cast<int>(pdata[5]);
-            temp_proto = std::vector<float>(pdata + 6, pdata + net_width);
+            proto_offset = 6;
         } else {
             cv::Mat scores(1, score_array_length, CV_32F, pdata + 4);
             cv::minMaxLoc(scores, 0, &max_class_score, 0, &classIdPoint);
             max_class_score = static_cast<float>(max_class_score);
-            temp_proto = std::vector<float>(pdata + 4 + score_array_length, pdata + net_width);
+            proto_offset = 4 + score_array_length;
         }
         if (max_class_score >= _classThreshold) {
-            picked_proposals.push_back(temp_proto);
+            picked_proposals.emplace_back(pdata + proto_offset, pdata + net_width);
             int left, top, width, height;
             if (_isNmsEmbedded) {
                 left   = MAX(static_cast<int>((pdata[0] - gpu_params[2]) / gpu_params[0] + 0.5), 0);
@@ -286,7 +287,12 @@ bool Yolov8SegTrt::OnnxDetectGpu(cv::Mat& srcImg, std::vector<OutputParams>& out
     }
 
     std::vector<int> nms_result;
-    cv::dnn::NMSBoxes(boxes, confidences, _classThreshold, _nmsThreshold, nms_result);
+    if (_isNmsEmbedded) {
+        nms_result.resize(boxes.size());
+        std::iota(nms_result.begin(), nms_result.end(), 0);
+    } else {
+        cv::dnn::NMSBoxes(boxes, confidences, _classThreshold, _nmsThreshold, nms_result);
+    }
     cv::Rect holeImgRect(0, 0, srcImg.cols, srcImg.rows);
     std::vector<OutputParams> temp_output;
     std::vector<std::vector<float>> temp_mask_proposals;
@@ -425,4 +431,163 @@ bool Yolov8SegTrt::OnnxBatchDetect(std::vector<cv::Mat>& srcImgs, std::vector<st
         output.push_back(temp_output);
     }
     return !output.empty();
+}
+
+bool Yolov8SegTrt::DetectRawBoxesGpu(cv::Mat& srcImg,
+                                     const std::vector<uint8_t>& allowedClasses,
+                                     std::vector<RawSegDetection>& detections) {
+    detections.clear();
+    if (srcImg.empty() || !_context || !_inputDevice || !_output0Device || !_output1Device)
+        return false;
+
+    if (!_gpuPreprocessInited) {
+        gpuPreprocessInit(_gpuCtx, srcImg.cols, srcImg.rows, _netWidth, _netHeight);
+        _gpuPreprocessInited = true;
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(_stream);
+
+    // Single CUDA stream: preprocess -> TRT enqueueV3 -> copy ONLY output0 (skip 3.28MB output1 D2H)
+    gpuPreprocessExecuteDirect(_gpuCtx, srcImg.data, srcImg.cols, srcImg.rows, (int)srcImg.step,
+                               static_cast<float*>(_inputDevice), stream);
+
+    nvinfer1::IExecutionContext* ctx = static_cast<nvinfer1::IExecutionContext*>(_context);
+    if (!ctx->enqueueV3(stream))
+        return false;
+
+    if (cudaMemcpyAsync(_output0Host, _output0Device, _output0Size, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+        return false;
+    if (cudaStreamSynchronize(stream) != cudaSuccess)
+        return false;
+
+    const int proto_channels = static_cast<int>(_output1Shape[1]);
+    const int net_width = _isNmsEmbedded ? static_cast<int>(_output0Shape[2]) : static_cast<int>(_output0Shape[1]);
+    const int score_array_length = net_width - 4 - proto_channels;
+    const int proto_copy_cnt = std::min(proto_channels, 32);
+
+    const float ratio = _gpuCtx.ratio;
+    const float pad_w = _gpuCtx.pad_w;
+    const float pad_h = _gpuCtx.pad_h;
+
+    cv::Mat output0;
+    if (_isNmsEmbedded) {
+        output0 = cv::Mat(static_cast<int>(_output0Shape[1]), static_cast<int>(_output0Shape[2]), CV_32F, _output0Host);
+    } else {
+        output0 = cv::Mat(static_cast<int>(_output0Shape[1]), static_cast<int>(_output0Shape[2]), CV_32F, _output0Host).t();
+    }
+
+    float* pdata = reinterpret_cast<float*>(output0.data);
+    const int rows = output0.rows;
+    const cv::Rect fullImgRect(0, 0, srcImg.cols, srcImg.rows);
+
+    std::vector<int> class_ids;
+    std::vector<float> confidences;
+    std::vector<cv::Rect> boxes;
+    std::vector<int> proto_rows;
+    class_ids.reserve(64);
+    confidences.reserve(64);
+    boxes.reserve(64);
+    proto_rows.reserve(64);
+
+    for (int r = 0; r < rows; ++r, pdata += net_width) {
+        double max_class_score = 0.0;
+        int cid = -1;
+        if (_isNmsEmbedded) {
+            max_class_score = pdata[4];
+            cid = static_cast<int>(pdata[5]);
+        } else {
+            cv::Mat scores(1, score_array_length, CV_32F, pdata + 4);
+            cv::Point classIdPoint;
+            cv::minMaxLoc(scores, 0, &max_class_score, 0, &classIdPoint);
+            cid = classIdPoint.x;
+        }
+        if (max_class_score < _classThreshold)
+            continue;
+        if (cid < 0 || (!allowedClasses.empty() && (cid >= (int)allowedClasses.size() || allowedClasses[cid] == 0)))
+            continue;
+
+        int left, top, width, height;
+        if (_isNmsEmbedded) {
+            left       = MAX(static_cast<int>((pdata[0] - pad_w) / ratio + 0.5f), 0);
+            top        = MAX(static_cast<int>((pdata[1] - pad_h) / ratio + 0.5f), 0);
+            int right  = MAX(static_cast<int>((pdata[2] - pad_w) / ratio + 0.5f), 0);
+            int bottom = MAX(static_cast<int>((pdata[3] - pad_h) / ratio + 0.5f), 0);
+            width  = right - left;
+            height = bottom - top;
+        } else {
+            float x = (pdata[0] - pad_w) / ratio;
+            float y = (pdata[1] - pad_h) / ratio;
+            float w = pdata[2] / ratio;
+            float h = pdata[3] / ratio;
+            left   = MAX(static_cast<int>(x - 0.5f * w + 0.5f), 0);
+            top    = MAX(static_cast<int>(y - 0.5f * h + 0.5f), 0);
+            width  = static_cast<int>(w + 0.5f);
+            height = static_cast<int>(h + 0.5f);
+        }
+
+        cv::Rect clipped = cv::Rect(left, top, width, height) & fullImgRect;
+        if (clipped.width <= 0 || clipped.height <= 0)
+            continue;
+
+        class_ids.push_back(cid);
+        confidences.push_back(static_cast<float>(max_class_score));
+        boxes.push_back(clipped);
+        proto_rows.push_back(r);
+    }
+
+    if (boxes.empty())
+        return true;
+
+    std::vector<int> keep;
+    if (_isNmsEmbedded) {
+        keep.resize(boxes.size());
+        std::iota(keep.begin(), keep.end(), 0);
+    } else {
+        cv::dnn::NMSBoxes(boxes, confidences, _classThreshold, _nmsThreshold, keep);
+    }
+
+    const int proto_offset = _isNmsEmbedded ? 6 : (4 + score_array_length);
+    detections.reserve(keep.size());
+    for (int idx : keep) {
+        RawSegDetection det;
+        det.classId = class_ids[idx];
+        det.confidence = confidences[idx];
+        det.box = boxes[idx];
+        const float* row_ptr = reinterpret_cast<const float*>(output0.data) + (size_t)proto_rows[idx] * net_width;
+        std::memset(det.coeffs, 0, sizeof(det.coeffs));
+        std::memcpy(det.coeffs, row_ptr + proto_offset, (size_t)proto_copy_cnt * sizeof(float));
+        detections.push_back(det);
+    }
+    return true;
+}
+
+bool Yolov8SegTrt::BuildInstanceMapGpu(int srcWidth, int srcHeight,
+                                       const std::vector<GpuMaskInstance>& instances,
+                                       bool doErode5x5,
+                                       cv::Mat& outInstanceMap) {
+    if (srcWidth <= 0 || srcHeight <= 0 || !_gpuPreprocessInited || !_output1Device)
+        return false;
+
+    outInstanceMap.create(srcHeight, srcWidth, CV_8UC1);
+    if (instances.empty()) {
+        outInstanceMap.setTo(0);
+        return true;
+    }
+
+    const int seg_c = static_cast<int>(_output1Shape[1]);
+    const int seg_h = static_cast<int>(_output1Shape[2]);
+    const int seg_w = static_cast<int>(_output1Shape[3]);
+    return gpuPostprocessCompositeAndErode(
+        _gpuCtx,
+        static_cast<const float*>(_output1Device),
+        seg_c, seg_h, seg_w,
+        srcWidth, srcHeight,
+        _maskThreshold,
+        instances.data(),
+        static_cast<int>(instances.size()),
+        doErode5x5,
+        outInstanceMap.data,
+        static_cast<int>(outInstanceMap.step),
+        _stream
+    );
 }

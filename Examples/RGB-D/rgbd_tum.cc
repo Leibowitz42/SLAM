@@ -102,9 +102,9 @@ int main(int argc, char **argv)
         if (bUseUmaZeroCopy && !bGlobalPinned)
             SetCudaPinnedAllocator();
         imRGB = cv::imread(string(argv[3])+"/"+vstrImageFilenamesRGB[ni],cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
-        imD = cv::imread(string(argv[3])+"/"+vstrImageFilenamesD[ni],cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
         if (bUseUmaZeroCopy && !bGlobalPinned)
-            cv::Mat::setDefaultAllocator(nullptr); // Reset to default for the rest of SLAM
+            cv::Mat::setDefaultAllocator(nullptr); // Restore default CPU allocator before loading CPU-only imD
+        imD = cv::imread(string(argv[3])+"/"+vstrImageFilenamesD[ni],cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
         double tframe = vTimestamps[ni];
 
         if(imRGB.empty())

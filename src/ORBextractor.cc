@@ -58,6 +58,9 @@
 #include <opencv2/imgproc/imgproc.hpp>
 #include <vector>
 #include <iostream>
+#include <cstdlib>
+#include <algorithm>
+#include <cmath>
 
 #include "ORBextractor.h"
 
@@ -464,6 +467,122 @@ namespace ORB_SLAM3
                 ++v0;
             umax[v] = v0;
             ++v0;
+        }
+    
+        mvBlurredPyramid.resize(nlevels);
+        mvLevelDescriptors.resize(nlevels);
+
+        mbFastOrb = true;
+        if (const char* env_fast = std::getenv("SLAM_FAST_ORB")) {
+            mbFastOrb = (std::atoi(env_fast) != 0);
+        }
+        mnOrbThreads = 4;
+        if (const char* env_th = std::getenv("SLAM_ORB_THREADS")) {
+            mnOrbThreads = std::atoi(env_th);
+        }
+        mnOrbThreads = std::max(1, std::min(8, mnOrbThreads));
+
+        static bool sOrbCfgLogged = false;
+        if (!sOrbCfgLogged) {
+            std::cout << "[Config] Fast ORB: " << (mbFastOrb ? "ENABLED" : "DISABLED")
+                      << ", ORB Threads: " << mnOrbThreads << std::endl;
+            sOrbCfgLogged = true;
+        }
+        if (mbFastOrb && mnOrbThreads > 1) {
+            InitThreadPool(mnOrbThreads);
+        }
+    }
+
+    ORBextractor::~ORBextractor()
+    {
+        StopThreadPool();
+    }
+
+    void ORBextractor::InitThreadPool(int numThreads)
+    {
+        const int numWorkers = std::max(0, numThreads - 1);
+        mvWorkers.reserve(numWorkers);
+        for (int w = 0; w < numWorkers; ++w) {
+            mvWorkers.emplace_back([this]() {
+                uint64_t seenGen = 0;
+                while (true) {
+                    std::function<void(int)> task;
+                    int numTasks = 0;
+                    {
+                        std::unique_lock<std::mutex> lock(mPoolMutex);
+                        mPoolCvWork.wait(lock, [this, seenGen]() {
+                            return mPoolStop || mPoolGeneration != seenGen;
+                        });
+                        if (mPoolStop)
+                            return;
+                        seenGen = mPoolGeneration;
+                        task = mPoolTask;
+                        numTasks = mPoolNumTasks;
+                    }
+                    while (true) {
+                        int idx = mPoolNextIdx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= numTasks)
+                            break;
+                        task(idx);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mPoolMutex);
+                        if (++mPoolDoneThreads == (int)mvWorkers.size()) {
+                            mPoolCvDone.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void ORBextractor::StopThreadPool()
+    {
+        if (mvWorkers.empty())
+            return;
+        {
+            std::lock_guard<std::mutex> lock(mPoolMutex);
+            mPoolStop = true;
+        }
+        mPoolCvWork.notify_all();
+        for (auto& t : mvWorkers) {
+            if (t.joinable())
+                t.join();
+        }
+        mvWorkers.clear();
+    }
+
+    void ORBextractor::ParallelForLevels(const std::function<void(int)>& fn)
+    {
+        if (mvWorkers.empty() || nlevels <= 1) {
+            for (int level = 0; level < nlevels; ++level)
+                fn(level);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mPoolMutex);
+            mPoolTask = fn;
+            mPoolNextIdx.store(0, std::memory_order_relaxed);
+            mPoolNumTasks = nlevels;
+            mPoolDoneThreads = 0;
+            ++mPoolGeneration;
+        }
+        mPoolCvWork.notify_all();
+
+        // Calling thread participates in work-stealing
+        while (true) {
+            int idx = mPoolNextIdx.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= nlevels)
+                break;
+            fn(idx);
+        }
+
+        {
+            std::unique_lock<std::mutex> lock(mPoolMutex);
+            mPoolCvDone.wait(lock, [this]() {
+                return mPoolDoneThreads == (int)mvWorkers.size();
+            });
+            mPoolTask = nullptr;
         }
     }
 
@@ -1151,6 +1270,137 @@ namespace ORB_SLAM3
             computeOrbDescriptor(keypoints[i], image, &pattern[0], descriptors.ptr((int)i));
     }
 
+    void ORBextractor::ProcessLevelFast(int level,
+                                        const cv::Mat& dynIntegral,
+                                        bool hasInstMap,
+                                        vector<KeyPoint>& outKeypoints,
+                                        cv::Mat& outDescriptors)
+    {
+        const float W = 35;
+        const cv::Mat& pyr = mvImagePyramid[level];
+        const int minBorderX = EDGE_THRESHOLD - 3;
+        const int minBorderY = minBorderX;
+        const int maxBorderX = pyr.cols - EDGE_THRESHOLD + 3;
+        const int maxBorderY = pyr.rows - EDGE_THRESHOLD + 3;
+
+        vector<cv::KeyPoint> vToDistributeKeys;
+        vToDistributeKeys.reserve(mnFeaturesPerLevel[level] * 10);
+
+        const float width = (float)(maxBorderX - minBorderX);
+        const float height = (float)(maxBorderY - minBorderY);
+        const int nCols = std::max(1, (int)(width / W));
+        const int nRows = std::max(1, (int)(height / W));
+        const int wCell = (int)std::ceil(width / nCols);
+        const int hCell = (int)std::ceil(height / nRows);
+
+        const float scale = mvScaleFactor[level];
+        const int maskCols = hasInstMap ? mInstanceMap.cols : 0;
+        const int maskRows = hasInstMap ? mInstanceMap.rows : 0;
+        const bool useIntegral = hasInstMap && !dynIntegral.empty();
+
+        vector<cv::KeyPoint> vKeysCell;
+        vKeysCell.reserve(64);
+
+        for (int i = 0; i < nRows; ++i) {
+            const int iniY = minBorderY + i * hCell;
+            int maxY = iniY + hCell + 6;
+            if (iniY >= maxBorderY - 3)
+                continue;
+            if (maxY > maxBorderY)
+                maxY = maxBorderY;
+
+            for (int j = 0; j < nCols; ++j) {
+                const int iniX = minBorderX + j * wCell;
+                int maxX = iniX + wCell + 6;
+                if (iniX >= maxBorderX - 6)
+                    continue;
+                if (maxX > maxBorderX)
+                    maxX = maxBorderX;
+
+                // Integral-image full-cell early-skip: if strictly inside image and 100% dynamic (255), skip FAST
+                if (useIntegral) {
+                    const float fx0 = iniX * scale;
+                    const float fy0 = iniY * scale;
+                    const float fx1 = maxX * scale;
+                    const float fy1 = maxY * scale;
+                    if (fx0 >= 0.0f && fy0 >= 0.0f && fx1 < (float)(maskCols - 1) && fy1 < (float)(maskRows - 1)) {
+                        const int ix0 = std::max(0, (int)std::floor(fx0));
+                        const int iy0 = std::max(0, (int)std::floor(fy0));
+                        const int ix1 = std::min(maskCols, (int)std::ceil(fx1) + 1);
+                        const int iy1 = std::min(maskRows, (int)std::ceil(fy1) + 1);
+                        const int cellArea = (ix1 - ix0) * (iy1 - iy0);
+                        if (cellArea > 0) {
+                            const int dynSum =
+                                dynIntegral.at<int>(iy1, ix1) -
+                                dynIntegral.at<int>(iy0, ix1) -
+                                dynIntegral.at<int>(iy1, ix0) +
+                                dynIntegral.at<int>(iy0, ix0);
+                            if (dynSum == cellArea) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                vKeysCell.clear();
+                const cv::Mat cellPatch = pyr.rowRange(iniY, maxY).colRange(iniX, maxX);
+                FAST(cellPatch, vKeysCell, iniThFAST, true);
+                if (vKeysCell.empty()) {
+                    FAST(cellPatch, vKeysCell, minThFAST, true);
+                }
+                if (vKeysCell.empty())
+                    continue;
+
+                // O(N) single-pass semantic mask filter directly on vKeysCell (fixes O(C^2) rescaling bug & float drift)
+                const float offX = (float)(j * wCell);
+                const float offY = (float)(i * hCell);
+                for (cv::KeyPoint& kp : vKeysCell) {
+                    kp.pt.x += offX;
+                    kp.pt.y += offY;
+                    if (hasInstMap) {
+                        const int x = cvRound((kp.pt.x + minBorderX) * scale);
+                        const int y = cvRound((kp.pt.y + minBorderY) * scale);
+                        if (x >= 0 && x < maskCols && y >= 0 && y < maskRows) {
+                            const uchar pv = mInstanceMap.at<uchar>(y, x);
+                            if (pv == 255) {
+                                continue;
+                            } else if (pv > 0) {
+                                kp.class_id = (int)pv;
+                            }
+                        }
+                    } else {
+                        kp.class_id = 0;
+                    }
+                    vToDistributeKeys.push_back(kp);
+                }
+            }
+        }
+
+        outKeypoints = DistributeOctTree(vToDistributeKeys, minBorderX, maxBorderX,
+                                         minBorderY, maxBorderY, mnFeaturesPerLevel[level], level);
+
+        const int scaledPatchSize = (int)(PATCH_SIZE * mvScaleFactor[level]);
+        const int nkps = (int)outKeypoints.size();
+        for (int i = 0; i < nkps; ++i) {
+            outKeypoints[i].pt.x += minBorderX;
+            outKeypoints[i].pt.y += minBorderY;
+            outKeypoints[i].octave = level;
+            outKeypoints[i].size = scaledPatchSize;
+        }
+
+        computeOrientation(pyr, outKeypoints, umax);
+
+        if (nkps > 0) {
+            cv::Mat& blurred = mvBlurredPyramid[level];
+            blurred.create(pyr.size(), pyr.type());
+            GaussianBlur(pyr, blurred, Size(7, 7), 2, 2, BORDER_REFLECT_101);
+            outDescriptors.create(nkps, 32, CV_8U);
+            computeDescriptors(blurred, outKeypoints, outDescriptors, pattern);
+        } else {
+            outDescriptors.release();
+        }
+    }
+
     int ORBextractor::operator()( InputArray _image, InputArray _mask, vector<KeyPoint>& _keypoints,
                                   OutputArray _descriptors, std::vector<int> &vLappingArea)
     {
@@ -1161,9 +1411,64 @@ namespace ORB_SLAM3
         Mat image = _image.getMat();
         assert(image.type() == CV_8UC1 );
 
-        // Pre-compute the scale pyramid
+        // Pre-compute the scale pyramid (sequential dependency level-1 -> level)
         ComputePyramid(image);
 
+        if (mbFastOrb) {
+            const bool hasInstMap = !mInstanceMap.empty();
+            if (hasInstMap) {
+                cv::compare(mInstanceMap, cv::Scalar(255), mDynBinaryMask, cv::CMP_EQ);
+                mDynBinaryMask.convertTo(mDynBinaryMask, CV_8U, 1.0 / 255.0);
+                cv::integral(mDynBinaryMask, mDynIntegral, CV_32S);
+            } else {
+                mDynIntegral.release();
+            }
+
+            vector<vector<KeyPoint>> allKeypoints(nlevels);
+            ParallelForLevels([&](int level) {
+                ProcessLevelFast(level, mDynIntegral, hasInstMap,
+                                 allKeypoints[level], mvLevelDescriptors[level]);
+            });
+
+            int nkeypoints = 0;
+            for (int level = 0; level < nlevels; ++level)
+                nkeypoints += (int)allKeypoints[level].size();
+
+            Mat descriptors;
+            if (nkeypoints == 0) {
+                _descriptors.release();
+            } else {
+                _descriptors.create(nkeypoints, 32, CV_8U);
+                descriptors = _descriptors.getMat();
+            }
+            _keypoints.resize(nkeypoints);
+
+            int monoIndex = 0, stereoIndex = nkeypoints - 1;
+            for (int level = 0; level < nlevels; ++level) {
+                vector<KeyPoint>& keypoints = allKeypoints[level];
+                const int nkps = (int)keypoints.size();
+                if (nkps == 0) continue;
+                const cv::Mat& desc = mvLevelDescriptors[level];
+                const float scale = mvScaleFactor[level];
+                for (int i = 0; i < nkps; ++i) {
+                    KeyPoint& kp = keypoints[i];
+                    if (level != 0)
+                        kp.pt *= scale;
+                    if (kp.pt.x >= vLappingArea[0] && kp.pt.x <= vLappingArea[1]) {
+                        _keypoints[stereoIndex] = kp;
+                        desc.row(i).copyTo(descriptors.row(stereoIndex));
+                        stereoIndex--;
+                    } else {
+                        _keypoints[monoIndex] = kp;
+                        desc.row(i).copyTo(descriptors.row(monoIndex));
+                        monoIndex++;
+                    }
+                }
+            }
+            return monoIndex;
+        }
+
+        // Legacy sequential path (for A/B benchmarking via SLAM_FAST_ORB=0)
         vector < vector<KeyPoint> > allKeypoints;
         ComputeKeyPointsOctTree(allKeypoints);
         //ComputeKeyPointsOld(allKeypoints);
@@ -1181,12 +1486,9 @@ namespace ORB_SLAM3
             descriptors = _descriptors.getMat();
         }
 
-        //_keypoints.clear();
-        //_keypoints.reserve(nkeypoints);
         _keypoints = vector<cv::KeyPoint>(nkeypoints);
 
         int offset = 0;
-        //Modified for speeding up stereo fisheye matching
         int monoIndex = 0, stereoIndex = nkeypoints-1;
         for (int level = 0; level < nlevels; ++level)
         {
@@ -1196,24 +1498,19 @@ namespace ORB_SLAM3
             if(nkeypointsLevel==0)
                 continue;
 
-            // preprocess the resized image
             Mat workingMat = mvImagePyramid[level].clone();
             GaussianBlur(workingMat, workingMat, Size(7, 7), 2, 2, BORDER_REFLECT_101);
 
-            // Compute the descriptors
-            //Mat desc = descriptors.rowRange(offset, offset + nkeypointsLevel);
             Mat desc = cv::Mat(nkeypointsLevel, 32, CV_8U);
             computeDescriptors(workingMat, keypoints, desc, pattern);
 
             offset += nkeypointsLevel;
 
-
-            float scale = mvScaleFactor[level]; //getScale(level, firstLevel, scaleFactor);
+            float scale = mvScaleFactor[level];
             int i = 0;
             for (vector<KeyPoint>::iterator keypoint = keypoints.begin(),
                          keypointEnd = keypoints.end(); keypoint != keypointEnd; ++keypoint){
 
-                // Scale keypoint coordinates
                 if (level != 0){
                     keypoint->pt *= scale;
                 }

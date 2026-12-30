@@ -3,6 +3,14 @@
 #include <vector>
 #include <opencv2/opencv.hpp>
 #include "yolov8_utils.h"
+#include "gpu_preprocess.h"
+
+struct RawSegDetection {
+    int classId = -1;
+    float confidence = 0.0f;
+    cv::Rect box;
+    float coeffs[32] = {0.0f};
+};
 
 /**
  * @brief Unified interface for YOLOv8 Segmentation Models
@@ -57,4 +65,27 @@ public:
      * @brief Batch detect (legacy CPU preprocessing)
      */
     virtual bool OnnxBatchDetect(std::vector<cv::Mat>& srcImgs, std::vector<std::vector<OutputParams>>& output) = 0;
+
+    virtual bool SupportsGpuPostproc() const { return false; }
+
+    virtual bool DetectRawBoxesGpu(cv::Mat& srcImg,
+                                   const std::vector<uint8_t>& allowedClasses,
+                                   std::vector<RawSegDetection>& detections) {
+        (void)srcImg;
+        (void)allowedClasses;
+        (void)detections;
+        return false;
+    }
+
+    virtual bool BuildInstanceMapGpu(int srcWidth, int srcHeight,
+                                     const std::vector<GpuMaskInstance>& instances,
+                                     bool doErode5x5,
+                                     cv::Mat& outInstanceMap) {
+        (void)srcWidth;
+        (void)srcHeight;
+        (void)instances;
+        (void)doErode5x5;
+        (void)outInstanceMap;
+        return false;
+    }
 };

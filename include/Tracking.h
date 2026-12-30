@@ -40,6 +40,8 @@
 #include "GeometricCamera.h"
 
 #include <mutex>
+#include <thread>
+#include <condition_variable>
 #include <unordered_set>
 #include "YoloDetect.h"
 
@@ -400,6 +402,23 @@ protected:
     Sophus::SE3f mTlr;
 
     void newParameterLoader(Settings* settings);
+
+    // Persistent semantic worker thread (avoids per-frame std::async spawn/join overhead)
+    void EnsureSemanticWorkerStarted();
+    void StopSemanticWorker();
+    void SemanticWorkerLoop();
+
+    std::thread mSemWorkerThread;
+    std::mutex mSemMutex;
+    std::condition_variable mSemCvReq;
+    std::condition_variable mSemCvDone;
+    cv::Mat mSemInputImg;
+    cv::Mat mSemOutputMask;
+    double mSemOutputMs = 0.0;
+    bool mSemHasJob = false;
+    bool mSemJobDone = false;
+    bool mSemStop = false;
+    bool mSemWorkerStarted = false;
 
 #ifdef REGISTER_LOOP
     bool Stop();

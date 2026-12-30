@@ -9,6 +9,7 @@
 #include <YoloDetect.h>
 #include <set>
 #include <cstdlib>
+#include <cstring>
 
 // using namespace dnn;
 // using namespace dnn;
@@ -65,7 +66,23 @@ YoloDetection::YoloDetection()
 
     mvDynamicNames = {"person"};
     mvCandidateNames = {"chair", "book"};
-    
+
+    if (const char* env_viewer = std::getenv("SLAM_USE_VIEWER")) {
+        mbDrawVis = (std::atoi(env_viewer) != 0);
+    }
+
+    if (mpModel) {
+        mvAllowedClassMask.assign(mpModel->_className.size(), 0);
+        for (size_t i = 0; i < mpModel->_className.size(); ++i) {
+            const std::string& cname = mpModel->_className[i];
+            if (std::find(mvDynamicNames.begin(), mvDynamicNames.end(), cname) != mvDynamicNames.end()) {
+                mvAllowedClassMask[i] = 2; // absolute dynamic
+            } else if (std::find(mvCandidateNames.begin(), mvCandidateNames.end(), cname) != mvCandidateNames.end()) {
+                mvAllowedClassMask[i] = 1; // candidate semi-dynamic
+            }
+        }
+    }
+
     // 初始化实例跟踪器
     mNextGlobalID = 1;  // 全局ID从1开始
 
@@ -96,128 +113,205 @@ YoloDetection::~YoloDetection()
 
 bool YoloDetection::Detect()
 {
-
-    // loading image
-    if(mRGB.empty())
-    {
+    mbGpuEroded = false;
+    if (mRGB.empty() || !mpModel) {
         std::cout << "Read image failed!" << std::endl;
-        return -1;
+        return false;
     }
-    
-    // ACADEMIC CONTRIBUTION & CPU ZERO-COPY OPTIMIZATION:
-    // We completely bypass the CPU BGR-to-RGB conversion (cv::cvtColor) and redundant deep copies (img.clone()).
-    // Since our custom Fused CUDA Preprocessing Kernel natively performs high-performance BGR-to-RGB channel swapping
-    // in VRAM, we directly pass the raw BGR matrix mRGB to the GPU. This eliminates 100% of CPU-side preprocessing overhead.
+
     cv::Mat img = mRGB;
     cv::Mat image = mRGB;
 
-    std::vector<cv::Scalar> color;
-    srand(time(0));
-    for (int i = 0; i < 80; i++) {
-        int b = rand() % 256;
-        int g = rand() % 256;
-        int r = rand() % 256;
-        color.push_back(cv::Scalar(b, g, r));
+    static bool sGpuPostproc = []() {
+        if (const char* env_gp = std::getenv("SLAM_GPU_POSTPROC")) {
+            return std::atoi(env_gp) != 0;
+        }
+        return true;
+    }();
+    static bool sGpuPostprocLogged = false;
+    if (!sGpuPostprocLogged) {
+        std::cout << "[Config] GPU Postproc: "
+                  << (sGpuPostproc ? "ENABLED" : "DISABLED")
+                  << " (backend_supported=" << (mpModel->SupportsGpuPostproc() ? 1 : 0)
+                  << ", draw_vis=" << (mbDrawVis ? 1 : 0) << ")" << std::endl;
+        sGpuPostprocLogged = true;
     }
+
+    // Fast path: end-to-end GPU semantic post-processing (skip 3.28MB output1 D2H, CPU mask resize/exp, CPU erode)
+    if (sGpuPostproc && !mbDrawVis && mpModel->SupportsGpuPostproc()) {
+        std::vector<RawSegDetection> rawDets;
+        mmDetectMap.clear();
+        mvDynamicArea.clear();
+
+        if (!mpModel->DetectRawBoxesGpu(image, mvAllowedClassMask, rawDets) || rawDets.empty()) {
+            UpdateInstanceTracker({}, {});
+            mInstanceMap.create(image.size(), CV_8UC1);
+            mInstanceMap.setTo(0);
+            mbGpuEroded = true;
+            mvDynamicArea.push_back(cv::Rect2i(1, 1, 1, 1));
+            return true;
+        }
+
+        std::vector<cv::Rect2f> candidateBboxes;
+        std::vector<std::string> candidateClassNames;
+        std::vector<int> candidateIndices;
+        candidateBboxes.reserve(rawDets.size());
+        candidateClassNames.reserve(rawDets.size());
+        candidateIndices.reserve(rawDets.size());
+
+        for (int i = 0; i < (int)rawDets.size(); ++i) {
+            const int cid = rawDets[i].classId;
+            if (cid < 0 || cid >= (int)mvAllowedClassMask.size()) continue;
+            if (mvAllowedClassMask[cid] == 1) {
+                candidateBboxes.push_back(rawDets[i].box);
+                candidateClassNames.push_back(mpModel->_className[cid]);
+                candidateIndices.push_back(i);
+            }
+        }
+
+        std::vector<int> globalIDs = UpdateInstanceTracker(candidateBboxes, candidateClassNames);
+        std::vector<int> detToCandIdx(rawDets.size(), -1);
+        for (size_t c = 0; c < candidateIndices.size(); ++c) {
+            detToCandIdx[candidateIndices[c]] = (int)c;
+        }
+
+        std::vector<GpuMaskInstance> gpuInsts;
+        gpuInsts.reserve(rawDets.size());
+        for (int i = 0; i < (int)rawDets.size(); ++i) {
+            const RawSegDetection& d = rawDets[i];
+            if (d.classId < 0 || d.classId >= (int)mvAllowedClassMask.size()) continue;
+            const uint8_t clsType = mvAllowedClassMask[d.classId];
+            int label = 0;
+            if (clsType == 2) {
+                label = 255;
+            } else if (clsType == 1) {
+                int cidx = detToCandIdx[i];
+                if (cidx >= 0 && cidx < (int)globalIDs.size()) {
+                    int sid = globalIDs[cidx];
+                    if (sid > 0 && sid < 250) label = sid;
+                }
+            }
+            if (label == 0) continue;
+
+            GpuMaskInstance inst;
+            inst.x1 = d.box.x;
+            inst.y1 = d.box.y;
+            inst.x2 = d.box.x + d.box.width;
+            inst.y2 = d.box.y + d.box.height;
+            inst.label = label;
+            std::memcpy(inst.coeffs, d.coeffs, sizeof(inst.coeffs));
+            gpuInsts.push_back(inst);
+
+            mmDetectMap[mpModel->_className[d.classId]].push_back(
+                cv::Rect2i(d.box.x, d.box.y, d.box.width, d.box.height));
+        }
+
+        if (mvDynamicArea.empty()) {
+            mvDynamicArea.push_back(cv::Rect2i(1, 1, 1, 1));
+        }
+
+        if (mpModel->BuildInstanceMapGpu(image.cols, image.rows, gpuInsts, true, mInstanceMap)) {
+            mbGpuEroded = true;
+            return true;
+        }
+        mInstanceMap.create(image.size(), CV_8UC1);
+        mInstanceMap.setTo(0);
+        mbGpuEroded = true;
+        return false;
+    }
+
+    // Legacy / PC ONNX / Visualization path
+    static std::vector<cv::Scalar> sColors;
+    if (mbDrawVis && sColors.empty()) {
+        sColors.reserve(80);
+        srand(0);
+        for (int i = 0; i < 80; i++) {
+            sColors.emplace_back(rand() % 256, rand() % 256, rand() % 256);
+        }
+    }
+
     std::vector<OutputParams> result;
-    mInstanceMap = cv::Mat::zeros(image.size(), CV_8UC1);
+    mInstanceMap.create(image.size(), CV_8UC1);
+    mInstanceMap.setTo(0);
 #ifdef USE_TENSORRT
     if (mpModel->OnnxDetectGpu(image, result)) {
 #else
     if (mpModel->OnnxDetect(image, result)) {
 #endif
-        
-        // ========== 步骤1: 收集半动态物体的bbox和类别，用于实例跟踪 ==========
         std::vector<cv::Rect2f> candidateBboxes;
         std::vector<std::string> candidateClassNames;
-        std::vector<int> candidateIndices;  // 记录在result中的索引
-        
-        for (int i = 0; i < result.size(); i++) {
-            if (count(mvCandidateNames.begin(), mvCandidateNames.end(), 
-                     mpModel->_className[result[i].id])) {
+        std::vector<int> candidateIndices;
+
+        for (int i = 0; i < (int)result.size(); i++) {
+            const int cid = result[i].id;
+            if (cid < 0 || cid >= (int)mvAllowedClassMask.size()) continue;
+            if (mvAllowedClassMask[cid] == 1) {
                 candidateBboxes.push_back(result[i].box);
-                candidateClassNames.push_back(mpModel->_className[result[i].id]);
+                candidateClassNames.push_back(mpModel->_className[cid]);
                 candidateIndices.push_back(i);
             }
         }
-        
-        // ========== 步骤2: 更新实例跟踪器，获取稳定的全局ID ==========
+
         std::vector<int> globalIDs = UpdateInstanceTracker(candidateBboxes, candidateClassNames);
-        
-        // ========== 步骤3: 生成mInstanceMap，使用稳定的全局ID ==========
-        mask = cv::Mat::zeros(image.size(), CV_8UC3);
-        mInstanceMap.setTo(0); // 彻底清空
-        
-        for (int i = 0; i < result.size(); i++) {
-            std::string className = mpModel->_className[result[i].id];
-            // Only process if the class is in our dynamic or candidate list
-            if (count(mvDynamicNames.begin(), mvDynamicNames.end(), className) == 0 &&
-                count(mvCandidateNames.begin(), mvCandidateNames.end(), className) == 0) {
-                continue;
+        std::vector<int> detToCandIdx(result.size(), -1);
+        for (size_t c = 0; c < candidateIndices.size(); ++c) {
+            detToCandIdx[candidateIndices[c]] = (int)c;
+        }
+
+        if (mbDrawVis) {
+            mask.create(image.size(), CV_8UC3);
+            mask.setTo(0);
+        }
+
+        for (int i = 0; i < (int)result.size(); i++) {
+            const int cid = result[i].id;
+            if (cid < 0 || cid >= (int)mvAllowedClassMask.size()) continue;
+            const uint8_t clsType = mvAllowedClassMask[cid];
+            if (clsType == 0) continue;
+
+            int left = result[i].box.x;
+            int top = result[i].box.y;
+            if (mbDrawVis) {
+                if (result[i].box.area() > 0) {
+                    rectangle(img, result[i].box, sColors[cid % 80], 2, 8);
+                }
+                if (result[i].rotatedBox.size.width * result[i].rotatedBox.size.height > 0) {
+                    DrawRotatedBox(img, result[i].rotatedBox, sColors[cid % 80], 2);
+                    left = result[i].rotatedBox.center.x;
+                    top = result[i].rotatedBox.center.y;
+                }
+                if (result[i].boxMask.rows && result[i].boxMask.cols > 0) {
+                    mask(result[i].box).setTo(sColors[cid % 80], result[i].boxMask);
+                }
             }
 
-            int left, top;
-            int color_num = i;
-            if (result[i].box.area() > 0) {
-                rectangle(img, result[i].box, color[result[i].id], 2, 8);
-                left = result[i].box.x;
-                top = result[i].box.y;
-            }
-
-            // 1. 可视化部分（保持原样，用于画出带颜色的分割图）
-            if (result[i].rotatedBox.size.width * result[i].rotatedBox.size.height > 0) {
-                DrawRotatedBox(img, result[i].rotatedBox, color[result[i].id], 2);
-                left = result[i].rotatedBox.center.x;
-                top = result[i].rotatedBox.center.y;
-            }
-            
-            // add masked image to mvDynamicMask  2. 核心分类逻辑
-            if (result[i].boxMask.rows && result[i].boxMask.cols > 0){
-                mask(result[i].box).setTo(color[result[i].id], result[i].boxMask);
-            }
             if (result[i].box.width <= 0 || result[i].box.height <= 0 || result[i].boxMask.empty())
                 continue;
-                
-            // 检查当前物体的类别名称是否在"预设动态物体列表(mvDynamicNames)"中
-            if (count(mvDynamicNames.begin(), mvDynamicNames.end(), className)){
+
+            if (clsType == 2) {
                 mInstanceMap(result[i].box).setTo(cv::Scalar(255), result[i].boxMask);
-            }
-            else if (count(mvCandidateNames.begin(), mvCandidateNames.end(), className)){
-                // ✅ 使用稳定的全局ID，而不是临时的candidateID
-                // 找到该检测在candidateIndices中的位置
-                auto it = std::find(candidateIndices.begin(), candidateIndices.end(), i);
-                if (it != candidateIndices.end()) {
-                    int idx = std::distance(candidateIndices.begin(), it);
-                    
-                    // 边界检查
-                    if (idx >= 0 && idx < (int)globalIDs.size()) {
-                        int stableID = globalIDs[idx];
-                        
-                        if (stableID > 0 && stableID < 250) {
-                            mInstanceMap(result[i].box).setTo(cv::Scalar(stableID), result[i].boxMask);
-                        }
-                    } else {
-                        std::cerr << "[Detect] ERROR: idx=" << idx << " out of range, globalIDs.size()=" 
-                                  << globalIDs.size() << std::endl;
+            } else if (clsType == 1) {
+                int idx = detToCandIdx[i];
+                if (idx >= 0 && idx < (int)globalIDs.size()) {
+                    int stableID = globalIDs[idx];
+                    if (stableID > 0 && stableID < 250) {
+                        mInstanceMap(result[i].box).setTo(cv::Scalar(stableID), result[i].boxMask);
                     }
                 }
             }
-            
-            // 3. 统计映射（保持原样，供 Viewer 使用）
-            cv:: Rect2i DetectArea(left, top, (result[i].box.width), (result[i].box.height));
-            mmDetectMap[mpModel->_className[result[i].id]].push_back(DetectArea);
-           
-        }
-        if (mvDynamicArea.size() == 0)
-        {
-            cv::Rect2i tDynamicArea(1, 1, 1, 1);
-            mvDynamicArea.push_back(tDynamicArea);
-        }
 
-    }
-    else
+            if (mbDrawVis) {
+                cv::Rect2i DetectArea(left, top, result[i].box.width, result[i].box.height);
+                mmDetectMap[mpModel->_className[cid]].push_back(DetectArea);
+            }
+        }
+        if (mvDynamicArea.empty()) {
+            mvDynamicArea.push_back(cv::Rect2i(1, 1, 1, 1));
+        }
+    } else {
         cout << "Detect Failed!" << endl;
-    
+    }
+
     return true;
 }
 

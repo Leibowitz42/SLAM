@@ -11,6 +11,10 @@
 #include <iostream>
 #include <utility>
 #include <time.h>
+#include <cstdint>
+#include <set>
+#include <map>
+#include <vector>
 using namespace std;
 class IYolov8Seg; // Forward declaration
 
@@ -23,6 +27,7 @@ public:
     void ClearImage();
     bool Detect();
     void ClearArea();
+    bool WasGpuEroded() const { return mbGpuEroded; }
     vector<cv::Rect2i> mvPersonArea = {};
 
 public:
@@ -58,6 +63,10 @@ private:
         TrackedInstance() : globalID(-1), framesSinceLastSeen(0) {}
     };
     
+    bool mbGpuEroded = false;
+    bool mbDrawVis = false;
+    std::vector<uint8_t> mvAllowedClassMask; // 0=ignore, 1=candidate, 2=dynamic
+
     std::vector<TrackedInstance> mTrackedInstances;  // 已跟踪的实例列表
     int mNextGlobalID;  // 下一个可用的全局ID
     

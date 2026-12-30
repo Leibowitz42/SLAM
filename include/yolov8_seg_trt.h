@@ -15,6 +15,14 @@ public:
     bool OnnxDetect(cv::Mat& srcImg, std::vector<OutputParams>& output) override;
     bool OnnxDetectGpu(cv::Mat& srcImg, std::vector<OutputParams>& output) override;
     bool OnnxBatchDetect(std::vector<cv::Mat>& srcImgs, std::vector<std::vector<OutputParams>>& output) override;
+    bool SupportsGpuPostproc() const override { return true; }
+    bool DetectRawBoxesGpu(cv::Mat& srcImg,
+                           const std::vector<uint8_t>& allowedClasses,
+                           std::vector<RawSegDetection>& detections) override;
+    bool BuildInstanceMapGpu(int srcWidth, int srcHeight,
+                             const std::vector<GpuMaskInstance>& instances,
+                             bool doErode5x5,
+                             cv::Mat& outInstanceMap) override;
 
 private:
     template <typename T>

@@ -653,7 +653,70 @@ namespace ORB_SLAM3
 
     Tracking::~Tracking()
     {
+        StopSemanticWorker();
         // f_track_stats.close();
+    }
+
+    void Tracking::EnsureSemanticWorkerStarted()
+    {
+        if (mSemWorkerStarted)
+            return;
+        mSemStop = false;
+        mSemHasJob = false;
+        mSemJobDone = false;
+        mSemWorkerThread = std::thread(&Tracking::SemanticWorkerLoop, this);
+        mSemWorkerStarted = true;
+    }
+
+    void Tracking::StopSemanticWorker()
+    {
+        if (!mSemWorkerStarted)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(mSemMutex);
+            mSemStop = true;
+        }
+        mSemCvReq.notify_all();
+        if (mSemWorkerThread.joinable()) {
+            mSemWorkerThread.join();
+        }
+        mSemInputImg.release();
+        mSemOutputMask.release();
+        mSemWorkerStarted = false;
+    }
+
+    void Tracking::SemanticWorkerLoop()
+    {
+        while (true) {
+            cv::Mat imgLocal;
+            {
+                std::unique_lock<std::mutex> lock(mSemMutex);
+                mSemCvReq.wait(lock, [this]() { return mSemStop || mSemHasJob; });
+                if (mSemStop && !mSemHasJob)
+                    return;
+                imgLocal = mSemInputImg;
+                mSemHasJob = false;
+            }
+
+            auto ty0 = std::chrono::steady_clock::now();
+            mpDetector->GetImage(imgLocal);
+            mpDetector->Detect();
+            cv::Mat rMask = mpDetector->mInstanceMap.clone();
+            if (!rMask.empty() && !mpDetector->WasGpuEroded()) {
+                static const cv::Mat kErode5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+                cv::erode(rMask, rMask, kErode5);
+            }
+            auto ty1 = std::chrono::steady_clock::now();
+            double pureMs = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(ty1 - ty0).count();
+
+            {
+                std::lock_guard<std::mutex> lock(mSemMutex);
+                mSemOutputMask = std::move(rMask);
+                mSemOutputMs = pureMs;
+                mSemJobDone = true;
+            }
+            mSemCvDone.notify_one();
+        }
     }
 
     void Tracking::newParameterLoader(Settings *settings)
@@ -1584,7 +1647,8 @@ namespace ORB_SLAM3
     {
         mImGray = imRGB;
         cv::Mat imDepth = imD;
-        cv::Mat InputImage = imRGB.clone();
+        // Preserve CudaPinnedAllocator backing buffer when headless viewer is off
+        cv::Mat InputImage = mpViewer ? imRGB.clone() : imRGB;
 
         // ==========================================
         // 模块 1. 异构平台双轨异步: 测量 YOLO 语义分割耗时
@@ -1605,6 +1669,18 @@ namespace ORB_SLAM3
             sAsyncConfigLogged = true;
         }
 
+        static bool sPersistentSemThread = []() {
+            if (const char* env_pt = std::getenv("SLAM_PERSISTENT_SEM_THREAD")) {
+                return std::atoi(env_pt) != 0;
+            }
+            return true;
+        }();
+        static bool sPersistentLogged = false;
+        if (!sPersistentLogged) {
+            cout << "[Config] Persistent Sem Thread: " << (sPersistentSemThread ? "ENABLED" : "DISABLED") << endl;
+            sPersistentLogged = true;
+        }
+
         auto t0 = std::chrono::steady_clock::now();
         double yolo_pure_ms = 0.0;
         auto run_yolo_task = [&]() {
@@ -1612,9 +1688,9 @@ namespace ORB_SLAM3
             mpDetector->GetImage(InputImage);
             mpDetector->Detect();
             cv::Mat rMask = mpDetector->mInstanceMap.clone();
-            if (!rMask.empty()) {
-                cv::Mat element = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
-                cv::erode(rMask, rMask, element);
+            if (!rMask.empty() && !mpDetector->WasGpuEroded()) {
+                static const cv::Mat kErode5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+                cv::erode(rMask, rMask, kErode5);
             }
             auto ty1 = std::chrono::steady_clock::now();
             yolo_pure_ms = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(ty1 - ty0).count();
@@ -1623,8 +1699,21 @@ namespace ORB_SLAM3
 
         std::future<cv::Mat> future_yolo;
         cv::Mat syncMask;
+        bool bUsedPersistent = false;
         if (sAsyncYolo) {
-            future_yolo = std::async(std::launch::async, run_yolo_task);
+            if (sPersistentSemThread) {
+                EnsureSemanticWorkerStarted();
+                {
+                    std::lock_guard<std::mutex> lock(mSemMutex);
+                    mSemInputImg = InputImage;
+                    mSemHasJob = true;
+                    mSemJobDone = false;
+                }
+                mSemCvReq.notify_one();
+                bUsedPersistent = true;
+            } else {
+                future_yolo = std::async(std::launch::async, run_yolo_task);
+            }
         } else {
             syncMask = run_yolo_task();
         }
@@ -1674,17 +1763,27 @@ namespace ORB_SLAM3
             cv::Mat dilatedMask;
             if (!lastMask.empty()) {
                 if (sDilateDownsample) {
-                    cv::Mat downsampledMask, downsampledDilated;
+                    static const cv::Mat kDsH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateDsKernel, 1));
+                    static const cv::Mat kDsV = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, sDilateDsKernel));
+                    cv::Mat downsampledMask, tmpDs, downsampledDilated;
                     cv::resize(lastMask, downsampledMask, cv::Size(), 0.25, 0.25, cv::INTER_NEAREST);
-                    cv::dilate(downsampledMask, downsampledDilated, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateDsKernel, sDilateDsKernel)));
+                    cv::dilate(downsampledMask, tmpDs, kDsH);
+                    cv::dilate(tmpDs, downsampledDilated, kDsV);
                     cv::resize(downsampledDilated, dilatedMask, lastMask.size(), 0, 0, cv::INTER_NEAREST);
                 } else {
-                    cv::dilate(lastMask, dilatedMask, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateKernel, sDilateKernel)));
+                    static const cv::Mat kDilH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateKernel, 1));
+                    static const cv::Mat kDilV = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, sDilateKernel));
+                    cv::Mat tmpDil;
+                    cv::dilate(lastMask, tmpDil, kDilH);
+                    cv::dilate(tmpDil, dilatedMask, kDilV);
                 }
             }
             if (bHasGeomMask) {
-                cv::Mat geomDil;
-                cv::dilate(mGeomDynamicMask, geomDil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7)));
+                static const cv::Mat kGeomH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 1));
+                static const cv::Mat kGeomV = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 7));
+                cv::Mat tmpGeom, geomDil;
+                cv::dilate(mGeomDynamicMask, tmpGeom, kGeomH);
+                cv::dilate(tmpGeom, geomDil, kGeomV);
                 if (dilatedMask.empty()) {
                     dilatedMask = geomDil;
                 } else if (geomDil.size() == dilatedMask.size()) {
@@ -1729,7 +1828,16 @@ namespace ORB_SLAM3
         double sync_wait_ms = 0.0;
         double time_yolo = 0.0;
         if (sAsyncYolo) {
-            currentMask = future_yolo.get();
+            if (bUsedPersistent) {
+                std::unique_lock<std::mutex> lock(mSemMutex);
+                mSemCvDone.wait(lock, [this]() { return mSemJobDone; });
+                currentMask = std::move(mSemOutputMask);
+                yolo_pure_ms = mSemOutputMs;
+                mSemInputImg.release();
+                mSemJobDone = false;
+            } else {
+                currentMask = future_yolo.get();
+            }
             auto t1 = std::chrono::steady_clock::now();
             sync_wait_ms = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t1 - t3).count();
             if (sync_wait_ms < 0.0) sync_wait_ms = 0.0;
