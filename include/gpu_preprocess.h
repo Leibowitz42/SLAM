@@ -41,9 +41,11 @@ struct GpuPreprocessContext {
 
     // GPU semantic post-processing buffers (lazy-allocated)
     void* d_instances = nullptr;      // GpuMaskInstance[max_instances]
-    uint8_t* d_raw_mask = nullptr;    // Composited instance map (CV_8UC1)
-    uint8_t* d_eroded_mask = nullptr; // 5x5 eroded instance map (CV_8UC1)
+    uint8_t* d_proto_mask = nullptr;  // 160x160 prototype-space instance map (CV_8UC1)
+    uint8_t* d_raw_mask = nullptr;    // Legacy/unused raw mask slot
+    uint8_t* d_eroded_mask = nullptr; // Output full-res instance map (CV_8UC1)
     uint8_t* h_pinned_mask = nullptr; // Pinned host staging buffer for D2H mask copy
+    size_t max_proto_pixels = 0;
     size_t max_mask_pixels = 0;
     int max_instances = 0;
 

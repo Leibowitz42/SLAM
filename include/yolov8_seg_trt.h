@@ -78,4 +78,13 @@ private:
     double _profPostTotalMs = 0.0;
     void InitProfilerIfEnabled();
     void DestroyProfiler();
+
+    // CUDA Graph acceleration for TensorRT enqueueV3 (SLAM_TRT_CUDA_GRAPH=1/0)
+    bool _useCudaGraph = true;
+    bool _trtGraphWarmDone = false;
+    bool _trtGraphTried = false;
+    bool _trtGraphReady = false;
+    void* _trtGraphExec = nullptr;
+    bool EnqueueInference(void* cudaStream);
+    void DestroyCudaGraph();
 };

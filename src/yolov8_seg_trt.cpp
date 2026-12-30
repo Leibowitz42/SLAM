@@ -83,6 +83,7 @@ void Yolov8SegTrt::DestroyProfiler() {
 
 Yolov8SegTrt::~Yolov8SegTrt() {
     DestroyProfiler();
+    DestroyCudaGraph();
     gpuPreprocessDestroy(_gpuCtx);
     if (_stream) {
         cudaStreamSynchronize(static_cast<cudaStream_t>(_stream));
@@ -205,7 +206,64 @@ bool Yolov8SegTrt::ReadModel(const std::string& modelPath, bool isCuda, int cuda
         OnnxBatchDetect(dummy, out);
         std::cout << "TensorRT warm up done." << std::endl;
     }
+    if (const char* env_cg = std::getenv("SLAM_TRT_CUDA_GRAPH")) {
+        _useCudaGraph = (std::atoi(env_cg) != 0);
+    }
+    std::cout << "[Config] TRT CUDA Graph: " << (_useCudaGraph ? "ENABLED" : "DISABLED") << std::endl;
     return true;
+}
+
+void Yolov8SegTrt::DestroyCudaGraph() {
+    if (_trtGraphExec) {
+        cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(_trtGraphExec));
+        _trtGraphExec = nullptr;
+    }
+    _trtGraphReady = false;
+}
+
+bool Yolov8SegTrt::EnqueueInference(void* cudaStream) {
+    cudaStream_t stream = static_cast<cudaStream_t>(cudaStream);
+    nvinfer1::IExecutionContext* ctx = static_cast<nvinfer1::IExecutionContext*>(_context);
+
+    if (_trtGraphReady && _trtGraphExec) {
+        return cudaGraphLaunch(static_cast<cudaGraphExec_t>(_trtGraphExec), stream) == cudaSuccess;
+    }
+
+    // Run one normal enqueueV3 first so TRT internal allocations settle before graph capture
+    if (_useCudaGraph && !_trtGraphTried && _trtGraphWarmDone) {
+        _trtGraphTried = true;
+        if (cudaStreamSynchronize(stream) == cudaSuccess &&
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+            bool enqOk = ctx->enqueueV3(stream);
+            cudaGraph_t graph = nullptr;
+            cudaError_t endErr = cudaStreamEndCapture(stream, &graph);
+            if (enqOk && endErr == cudaSuccess && graph != nullptr) {
+                cudaGraphExec_t exec = nullptr;
+#if CUDART_VERSION >= 12000
+                cudaError_t instErr = cudaGraphInstantiate(&exec, graph, 0);
+#else
+                cudaError_t instErr = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+#endif
+                cudaGraphDestroy(graph);
+                if (instErr == cudaSuccess && exec != nullptr) {
+                    _trtGraphExec = exec;
+                    _trtGraphReady = true;
+                    std::cout << "[TRT] CUDA Graph captured successfully." << std::endl;
+                    return cudaGraphLaunch(exec, stream) == cudaSuccess;
+                }
+            } else {
+                if (graph) cudaGraphDestroy(graph);
+                cudaGetLastError();
+            }
+        } else {
+            cudaGetLastError();
+        }
+        std::cerr << "[TRT] WARN: CUDA Graph capture failed, falling back to enqueueV3." << std::endl;
+    }
+
+    bool ok = ctx->enqueueV3(stream);
+    if (ok) _trtGraphWarmDone = true;
+    return ok;
 }
 
 int Yolov8SegTrt::PreProcessing(const std::vector<cv::Mat>& srcImgs, std::vector<cv::Mat>& outSrcImgs, std::vector<cv::Vec4d>& params) {
@@ -261,9 +319,8 @@ bool Yolov8SegTrt::OnnxDetectGpu(cv::Mat& srcImg, std::vector<OutputParams>& out
                                static_cast<float*>(_inputDevice), stream);
     if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterPre), stream);
 
-    nvinfer1::IExecutionContext* ctx = static_cast<nvinfer1::IExecutionContext*>(_context);
     auto t_enq0 = std::chrono::steady_clock::now();
-    if (!ctx->enqueueV3(stream)) return false;
+    if (!EnqueueInference(stream)) return false;
     auto t_enq1 = std::chrono::steady_clock::now();
     if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterTrt), stream);
 
@@ -525,9 +582,8 @@ bool Yolov8SegTrt::DetectRawBoxesGpu(cv::Mat& srcImg,
                                static_cast<float*>(_inputDevice), stream);
     if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterPre), stream);
 
-    nvinfer1::IExecutionContext* ctx = static_cast<nvinfer1::IExecutionContext*>(_context);
     auto t_enq0 = std::chrono::steady_clock::now();
-    if (!ctx->enqueueV3(stream))
+    if (!EnqueueInference(stream))
         return false;
     auto t_enq1 = std::chrono::steady_clock::now();
     if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterTrt), stream);

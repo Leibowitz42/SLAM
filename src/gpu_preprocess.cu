@@ -74,87 +74,74 @@ __global__ void preprocessKernel(
 }
 
 /**
- * Fused GPU mask decode + priority composite kernel.
- *
- * Samples the prototype tensor [seg_c, seg_h, seg_w] bilinearly AT MOST ONCE
- * per pixel (only when covered by >=1 instance box), evaluates dot products in
- * logit space (avoiding expf/sigmoid), and guarantees label 255 (dynamic)
- * always takes priority over 1..249 (candidate instance IDs).
+ * Stage 1 (160x160 proto space): coalesced single-tap decode + priority composite.
+ * Matches YOLOv8 GetMask2 cropping geometry with 48x fewer global loads than
+ * full-resolution 640x480 4-tap bilinear sampling.
  */
-__global__ void maskDecodeCompositeKernel(
+__global__ void protoDecodeKernel(
     const float* __restrict__ d_protos,
     int seg_c, int seg_h, int seg_w,
-    int src_width, int src_height,
     int dst_width, int dst_height,
     float ratio, float pad_w, float pad_h,
     float logit_th,
     const GpuMaskInstance* __restrict__ d_instances,
     int num_instances,
-    uint8_t* __restrict__ d_out_mask
+    uint8_t* __restrict__ d_proto_mask
 )
 {
-    int ix = blockIdx.x * blockDim.x + threadIdx.x;
-    int iy = blockIdx.y * blockDim.y + threadIdx.y;
-    if (ix >= src_width || iy >= src_height)
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= seg_w || py >= seg_h)
         return;
+
+    const float sx = (float)seg_w / (float)dst_width;
+    const float sy = (float)seg_h / (float)dst_height;
 
     bool any_cover = false;
     for (int k = 0; k < num_instances; ++k) {
         const GpuMaskInstance& inst = d_instances[k];
-        if (ix >= inst.x1 && ix < inst.x2 && iy >= inst.y1 && iy < inst.y2) {
+        int rx1 = (int)floorf(((float)inst.x1 * ratio + pad_w) * sx);
+        int ry1 = (int)floorf(((float)inst.y1 * ratio + pad_h) * sy);
+        int rx2 = (int)ceilf(((float)inst.x2 * ratio + pad_w) * sx);
+        int ry2 = (int)ceilf(((float)inst.y2 * ratio + pad_h) * sy);
+        rx1 = max(0, min(rx1, seg_w - 1));
+        ry1 = max(0, min(ry1, seg_h - 1));
+        rx2 = max(rx1 + 1, min(rx2, seg_w));
+        ry2 = max(ry1 + 1, min(ry2, seg_h));
+        if (px >= rx1 && px < rx2 && py >= ry1 && py < ry2) {
             any_cover = true;
             break;
         }
     }
 
-    const int out_idx = iy * src_width + ix;
+    const int p_idx = py * seg_w + px;
     if (!any_cover) {
-        d_out_mask[out_idx] = 0;
+        d_proto_mask[p_idx] = 0;
         return;
     }
 
-    float scale_x = (float)seg_w / (float)dst_width;
-    float scale_y = (float)seg_h / (float)dst_height;
-    float px = (((float)ix + 0.5f) * ratio + pad_w) * scale_x - 0.5f;
-    float py = (((float)iy + 0.5f) * ratio + pad_h) * scale_y - 0.5f;
-    px = fminf(fmaxf(px, 0.0f), (float)(seg_w - 1));
-    py = fminf(fmaxf(py, 0.0f), (float)(seg_h - 1));
-
-    int x0 = (int)floorf(px);
-    int y0 = (int)floorf(py);
-    int x1 = min(x0 + 1, seg_w - 1);
-    int y1 = min(y0 + 1, seg_h - 1);
-    float wx = px - (float)x0;
-    float wy = py - (float)y0;
-    float w00 = (1.0f - wx) * (1.0f - wy);
-    float w01 = wx * (1.0f - wy);
-    float w10 = (1.0f - wx) * wy;
-    float w11 = wx * wy;
-
     const int plane = seg_h * seg_w;
-    const int o00 = y0 * seg_w + x0;
-    const int o01 = y0 * seg_w + x1;
-    const int o10 = y1 * seg_w + x0;
-    const int o11 = y1 * seg_w + x1;
-
     float pv[32];
     const int c_lim = (seg_c < 32) ? seg_c : 32;
     #pragma unroll
     for (int c = 0; c < 32; ++c) {
-        if (c < c_lim) {
-            const float* ch = d_protos + c * plane;
-            pv[c] = w00 * ch[o00] + w01 * ch[o01] + w10 * ch[o10] + w11 * ch[o11];
-        } else {
-            pv[c] = 0.0f;
-        }
+        pv[c] = (c < c_lim) ? d_protos[c * plane + p_idx] : 0.0f;
     }
 
     uint8_t out_label = 0;
     for (int k = 0; k < num_instances; ++k) {
         const GpuMaskInstance& inst = d_instances[k];
-        if (ix < inst.x1 || ix >= inst.x2 || iy < inst.y1 || iy >= inst.y2)
-            continue;
         if (out_label == 255 && inst.label != 255)
+            continue;
+        int rx1 = (int)floorf(((float)inst.x1 * ratio + pad_w) * sx);
+        int ry1 = (int)floorf(((float)inst.y1 * ratio + pad_h) * sy);
+        int rx2 = (int)ceilf(((float)inst.x2 * ratio + pad_w) * sx);
+        int ry2 = (int)ceilf(((float)inst.y2 * ratio + pad_h) * sy);
+        rx1 = max(0, min(rx1, seg_w - 1));
+        ry1 = max(0, min(ry1, seg_h - 1));
+        rx2 = max(rx1 + 1, min(rx2, seg_w));
+        ry2 = max(ry1 + 1, min(ry2, seg_h));
+        if (px < rx1 || px >= rx2 || py < ry1 || py >= ry2)
             continue;
 
         float dot = 0.0f;
@@ -165,42 +152,63 @@ __global__ void maskDecodeCompositeKernel(
         if (dot > logit_th) {
             out_label = (uint8_t)inst.label;
             if (out_label == 255)
-                break;
+                break; // Absolute dynamic overrides candidate IDs
         }
     }
 
-    d_out_mask[out_idx] = out_label;
+    d_proto_mask[p_idx] = out_label;
 }
 
 /**
- * 5x5 MORPH_RECT erosion kernel matching OpenCV cv::erode default border
- * semantics (out-of-bounds pixels are treated as +inf / 255 and ignored).
+ * Stage 2 (640x480 full res): fused nearest upsample + 5x5 MORPH_RECT erosion
+ * reading ONLY the 25.6 KB L1/L2-resident uint8 prototype mask.
  */
-__global__ void erode5x5Kernel(
-    const uint8_t* __restrict__ src,
-    uint8_t*       __restrict__ dst,
-    int w, int h
+__global__ void upsampleAndErode5x5Kernel(
+    const uint8_t* __restrict__ d_proto_mask,
+    int seg_h, int seg_w,
+    int src_width, int src_height,
+    int dst_width, int dst_height,
+    float ratio, float pad_w, float pad_h,
+    int do_erode_5x5,
+    uint8_t* __restrict__ d_out_mask
 )
 {
     int ix = blockIdx.x * blockDim.x + threadIdx.x;
     int iy = blockIdx.y * blockDim.y + threadIdx.y;
-    if (ix >= w || iy >= h)
+    if (ix >= src_width || iy >= src_height)
         return;
 
-    int x0 = max(0, ix - 2);
-    int x1 = min(w - 1, ix + 2);
-    int y0 = max(0, iy - 2);
-    int y1 = min(h - 1, iy + 2);
+    const float sx = (float)seg_w / (float)dst_width;
+    const float sy = (float)seg_h / (float)dst_height;
+
+    if (!do_erode_5x5) {
+        int px = (int)floorf(((float)ix * ratio + pad_w) * sx);
+        int py = (int)floorf(((float)iy * ratio + pad_h) * sy);
+        px = max(0, min(px, seg_w - 1));
+        py = max(0, min(py, seg_h - 1));
+        d_out_mask[iy * src_width + ix] = d_proto_mask[py * seg_w + px];
+        return;
+    }
+
+    const int ix0 = max(0, ix - 2);
+    const int ix1 = min(src_width - 1, ix + 2);
+    const int iy0 = max(0, iy - 2);
+    const int iy1 = min(src_height - 1, iy + 2);
+
+    int px0 = max(0, min((int)floorf(((float)ix0 * ratio + pad_w) * sx), seg_w - 1));
+    int px1 = max(0, min((int)floorf(((float)ix1 * ratio + pad_w) * sx), seg_w - 1));
+    int py0 = max(0, min((int)floorf(((float)iy0 * ratio + pad_h) * sy), seg_h - 1));
+    int py1 = max(0, min((int)floorf(((float)iy1 * ratio + pad_h) * sy), seg_h - 1));
 
     uint8_t min_v = 255;
-    for (int y = y0; y <= y1; ++y) {
-        const uint8_t* row = src + y * w;
-        for (int x = x0; x <= x1; ++x) {
-            uint8_t v = row[x];
+    for (int py = py0; py <= py1; ++py) {
+        const uint8_t* row = d_proto_mask + py * seg_w;
+        for (int px = px0; px <= px1; ++px) {
+            uint8_t v = row[px];
             if (v < min_v) min_v = v;
         }
     }
-    dst[iy * w + ix] = min_v;
+    d_out_mask[iy * src_width + ix] = min_v;
 }
 
 void gpuPreprocessInit(GpuPreprocessContext& ctx,
@@ -387,13 +395,22 @@ bool gpuPostprocessCompositeAndErode(GpuPreprocessContext& ctx,
         return true;
     }
 
+    const size_t proto_pixels = (size_t)seg_w * seg_h;
+    if (proto_pixels > ctx.max_proto_pixels) {
+        if (ctx.d_proto_mask) { cudaFree(ctx.d_proto_mask); ctx.d_proto_mask = nullptr; }
+        if (cudaMalloc(&ctx.d_proto_mask, proto_pixels) != cudaSuccess) {
+            std::cerr << "[GPU Postprocess] Failed to allocate proto mask buffer ("
+                      << proto_pixels << " bytes)." << std::endl;
+            return false;
+        }
+        ctx.max_proto_pixels = proto_pixels;
+    }
+
     const size_t mask_pixels = (size_t)src_width * src_height;
     if (mask_pixels > ctx.max_mask_pixels) {
-        if (ctx.d_raw_mask)    { cudaFree(ctx.d_raw_mask);        ctx.d_raw_mask = nullptr; }
         if (ctx.d_eroded_mask) { cudaFree(ctx.d_eroded_mask);     ctx.d_eroded_mask = nullptr; }
         if (ctx.h_pinned_mask) { cudaFreeHost(ctx.h_pinned_mask); ctx.h_pinned_mask = nullptr; }
-        if (cudaMalloc(&ctx.d_raw_mask, mask_pixels) != cudaSuccess ||
-            cudaMalloc(&ctx.d_eroded_mask, mask_pixels) != cudaSuccess ||
+        if (cudaMalloc(&ctx.d_eroded_mask, mask_pixels) != cudaSuccess ||
             cudaMallocHost(&ctx.h_pinned_mask, mask_pixels) != cudaSuccess) {
             std::cerr << "[GPU Postprocess] Failed to allocate mask buffers ("
                       << mask_pixels << " bytes)." << std::endl;
@@ -426,29 +443,30 @@ bool gpuPostprocessCompositeAndErode(GpuPreprocessContext& ctx,
     float logit_th = std::log(th / (1.0f - th));
 
     dim3 block(16, 16);
-    dim3 grid((src_width + block.x - 1) / block.x,
-              (src_height + block.y - 1) / block.y);
-
-    maskDecodeCompositeKernel<<<grid, block, 0, cuda_stream>>>(
+    dim3 pgrid((seg_w + block.x - 1) / block.x,
+               (seg_h + block.y - 1) / block.y);
+    protoDecodeKernel<<<pgrid, block, 0, cuda_stream>>>(
         d_protos, seg_c, seg_h, seg_w,
-        src_width, src_height,
         ctx.dst_width, ctx.dst_height,
         ctx.ratio, ctx.pad_w, ctx.pad_h,
         logit_th,
         static_cast<const GpuMaskInstance*>(ctx.d_instances),
         num_instances,
-        ctx.d_raw_mask
+        ctx.d_proto_mask
     );
 
-    const uint8_t* d_out = ctx.d_raw_mask;
-    if (do_erode_5x5) {
-        erode5x5Kernel<<<grid, block, 0, cuda_stream>>>(
-            ctx.d_raw_mask, ctx.d_eroded_mask, src_width, src_height
-        );
-        d_out = ctx.d_eroded_mask;
-    }
+    dim3 grid((src_width + block.x - 1) / block.x,
+              (src_height + block.y - 1) / block.y);
+    upsampleAndErode5x5Kernel<<<grid, block, 0, cuda_stream>>>(
+        ctx.d_proto_mask, seg_h, seg_w,
+        src_width, src_height,
+        ctx.dst_width, ctx.dst_height,
+        ctx.ratio, ctx.pad_w, ctx.pad_h,
+        do_erode_5x5 ? 1 : 0,
+        ctx.d_eroded_mask
+    );
 
-    if (cudaMemcpyAsync(ctx.h_pinned_mask, d_out, mask_pixels,
+    if (cudaMemcpyAsync(ctx.h_pinned_mask, ctx.d_eroded_mask, mask_pixels,
                         cudaMemcpyDeviceToHost, cuda_stream) != cudaSuccess) {
         return false;
     }
@@ -475,6 +493,11 @@ void gpuPreprocessDestroy(GpuPreprocessContext& ctx)
         cudaFree(ctx.d_instances);
         ctx.d_instances = nullptr;
     }
+    if (ctx.d_proto_mask) {
+        cudaFree(ctx.d_proto_mask);
+        ctx.d_proto_mask = nullptr;
+    }
+    ctx.max_proto_pixels = 0;
     if (ctx.d_raw_mask) {
         cudaFree(ctx.d_raw_mask);
         ctx.d_raw_mask = nullptr;
