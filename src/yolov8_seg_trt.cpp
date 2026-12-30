@@ -3,6 +3,9 @@
 #include <cstring>
 #include <algorithm>
 #include <numeric>
+#include <chrono>
+#include <cstdlib>
+#include <iomanip>
 
 #include <NvInferRuntime.h>
 #include <cuda_runtime_api.h>
@@ -38,18 +41,59 @@ inline size_t elementSize(nvinfer1::DataType dt) {
 }
 } // namespace
 
+void Yolov8SegTrt::InitProfilerIfEnabled() {
+    if (_evStart) return;
+    if (const char* env_p = std::getenv("SLAM_PROFILE_YOLO")) {
+        _profileEnabled = (std::atoi(env_p) != 0);
+    }
+    if (!_profileEnabled) return;
+    cudaEvent_t e0, e1, e2, e3;
+    if (cudaEventCreate(&e0) == cudaSuccess &&
+        cudaEventCreate(&e1) == cudaSuccess &&
+        cudaEventCreate(&e2) == cudaSuccess &&
+        cudaEventCreate(&e3) == cudaSuccess) {
+        _evStart = e0;
+        _evAfterPre = e1;
+        _evAfterTrt = e2;
+        _evAfterD2h = e3;
+    } else {
+        _profileEnabled = false;
+    }
+}
+
+void Yolov8SegTrt::DestroyProfiler() {
+    if (_profileEnabled && _profFrames > 0) {
+        const double inv = 1.0 / static_cast<double>(_profFrames);
+        std::cout << std::fixed << std::setprecision(3)
+                  << "[TRT Profile] mode=" << (_profMode == 2 ? "gpu_postproc" : "legacy")
+                  << " frames=" << _profFrames
+                  << " | pre_gpu=" << (_profPreGpuMs * inv) << "ms"
+                  << " | enqueue_cpu=" << (_profEnqueueCpuMs * inv) << "ms"
+                  << " | trt_gpu=" << (_profTrtGpuMs * inv) << "ms"
+                  << " | d2h=" << (_profD2hMs * inv) << "ms"
+                  << " | cpu_parse=" << (_profCpuParseMs * inv) << "ms"
+                  << " | post_total=" << (_profPostTotalMs * inv) << "ms"
+                  << std::endl;
+    }
+    if (_evStart)    { cudaEventDestroy(static_cast<cudaEvent_t>(_evStart));    _evStart = nullptr; }
+    if (_evAfterPre) { cudaEventDestroy(static_cast<cudaEvent_t>(_evAfterPre)); _evAfterPre = nullptr; }
+    if (_evAfterTrt) { cudaEventDestroy(static_cast<cudaEvent_t>(_evAfterTrt)); _evAfterTrt = nullptr; }
+    if (_evAfterD2h) { cudaEventDestroy(static_cast<cudaEvent_t>(_evAfterD2h)); _evAfterD2h = nullptr; }
+}
+
 Yolov8SegTrt::~Yolov8SegTrt() {
+    DestroyProfiler();
     gpuPreprocessDestroy(_gpuCtx);
     if (_stream) {
         cudaStreamSynchronize(static_cast<cudaStream_t>(_stream));
         cudaStreamDestroy(static_cast<cudaStream_t>(_stream));
         _stream = nullptr;
     }
-    if (_inputDevice)  { cudaFree(_inputDevice);   _inputDevice = nullptr; }
-    if (_output0Device){ cudaFree(_output0Device);  _output0Device = nullptr; }
-    if (_output1Device){ cudaFree(_output1Device);  _output1Device = nullptr; }
-    if (_output0Host)  { delete[] _output0Host;    _output0Host = nullptr; }
-    if (_output1Host) { delete[] _output1Host;    _output1Host = nullptr; }
+    if (_inputDevice)   { cudaFree(_inputDevice);     _inputDevice = nullptr; }
+    if (_output0Device) { cudaFree(_output0Device);   _output0Device = nullptr; }
+    if (_output1Device) { cudaFree(_output1Device);   _output1Device = nullptr; }
+    if (_output0Host)   { cudaFreeHost(_output0Host); _output0Host = nullptr; }
+    if (_output1Host)   { cudaFreeHost(_output1Host); _output1Host = nullptr; }
     if (_context) {
         delete static_cast<nvinfer1::IExecutionContext*>(_context);
         _context = nullptr;
@@ -209,18 +253,40 @@ bool Yolov8SegTrt::OnnxDetectGpu(cv::Mat& srcImg, std::vector<OutputParams>& out
 
     // EVOLUTION 2.0: True UMA Zero-Copy. The raw image writes its output directly into TensorRT's bindings buffer!
     // No D2D copy overhead. No memory controller congestion.
+    InitProfilerIfEnabled();
+    if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evStart), stream);
+
     // Single CUDA stream: enqueue fused preprocess directly ahead of TensorRT without mid-pipeline sync
     gpuPreprocessExecuteDirect(_gpuCtx, srcImg.data, srcImg.cols, srcImg.rows, (int)srcImg.step,
                                static_cast<float*>(_inputDevice), stream);
+    if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterPre), stream);
 
     nvinfer1::IExecutionContext* ctx = static_cast<nvinfer1::IExecutionContext*>(_context);
+    auto t_enq0 = std::chrono::steady_clock::now();
     if (!ctx->enqueueV3(stream)) return false;
-    
+    auto t_enq1 = std::chrono::steady_clock::now();
+    if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterTrt), stream);
+
     if (cudaMemcpyAsync(_output0Host, _output0Device, _output0Size, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
         cudaMemcpyAsync(_output1Host, _output1Device, _output1Size, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
         return false;
+    if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterD2h), stream);
     if (cudaStreamSynchronize(stream) != cudaSuccess)
         return false;
+
+    auto t_post0 = std::chrono::steady_clock::now();
+    if (_profileEnabled) {
+        float ms_pre = 0.0f, ms_trt = 0.0f, ms_d2h = 0.0f;
+        cudaEventElapsedTime(&ms_pre, static_cast<cudaEvent_t>(_evStart), static_cast<cudaEvent_t>(_evAfterPre));
+        cudaEventElapsedTime(&ms_trt, static_cast<cudaEvent_t>(_evAfterPre), static_cast<cudaEvent_t>(_evAfterTrt));
+        cudaEventElapsedTime(&ms_d2h, static_cast<cudaEvent_t>(_evAfterTrt), static_cast<cudaEvent_t>(_evAfterD2h));
+        _profMode = 1;
+        _profFrames++;
+        _profPreGpuMs += ms_pre;
+        _profEnqueueCpuMs += std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_enq1 - t_enq0).count();
+        _profTrtGpuMs += ms_trt;
+        _profD2hMs += ms_d2h;
+    }
 
     // Post processing
     int64_t one_output_length = VectorProduct(_output0Shape) / _output0Shape[0];
@@ -314,6 +380,10 @@ bool Yolov8SegTrt::OnnxDetectGpu(cv::Mat& srcImg, std::vector<OutputParams>& out
     cv::Mat mask_protos(mask_protos_shape, CV_32F, _output1Host);
     for (size_t i = 0; i < temp_mask_proposals.size(); ++i)
         GetMask2(cv::Mat(temp_mask_proposals[i]).t(), mask_protos, temp_output[i], mask_params);
+    if (_profileEnabled) {
+        auto t_post1 = std::chrono::steady_clock::now();
+        _profPostTotalMs += std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_post1 - t_post0).count();
+    }
     output = temp_output;
     return !output.empty();
 }
@@ -447,18 +517,40 @@ bool Yolov8SegTrt::DetectRawBoxesGpu(cv::Mat& srcImg,
 
     cudaStream_t stream = static_cast<cudaStream_t>(_stream);
 
+    InitProfilerIfEnabled();
+    if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evStart), stream);
+
     // Single CUDA stream: preprocess -> TRT enqueueV3 -> copy ONLY output0 (skip 3.28MB output1 D2H)
     gpuPreprocessExecuteDirect(_gpuCtx, srcImg.data, srcImg.cols, srcImg.rows, (int)srcImg.step,
                                static_cast<float*>(_inputDevice), stream);
+    if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterPre), stream);
 
     nvinfer1::IExecutionContext* ctx = static_cast<nvinfer1::IExecutionContext*>(_context);
+    auto t_enq0 = std::chrono::steady_clock::now();
     if (!ctx->enqueueV3(stream))
         return false;
+    auto t_enq1 = std::chrono::steady_clock::now();
+    if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterTrt), stream);
 
     if (cudaMemcpyAsync(_output0Host, _output0Device, _output0Size, cudaMemcpyDeviceToHost, stream) != cudaSuccess)
         return false;
+    if (_profileEnabled) cudaEventRecord(static_cast<cudaEvent_t>(_evAfterD2h), stream);
     if (cudaStreamSynchronize(stream) != cudaSuccess)
         return false;
+
+    auto t_parse0 = std::chrono::steady_clock::now();
+    if (_profileEnabled) {
+        float ms_pre = 0.0f, ms_trt = 0.0f, ms_d2h = 0.0f;
+        cudaEventElapsedTime(&ms_pre, static_cast<cudaEvent_t>(_evStart), static_cast<cudaEvent_t>(_evAfterPre));
+        cudaEventElapsedTime(&ms_trt, static_cast<cudaEvent_t>(_evAfterPre), static_cast<cudaEvent_t>(_evAfterTrt));
+        cudaEventElapsedTime(&ms_d2h, static_cast<cudaEvent_t>(_evAfterTrt), static_cast<cudaEvent_t>(_evAfterD2h));
+        _profMode = 2;
+        _profFrames++;
+        _profPreGpuMs += ms_pre;
+        _profEnqueueCpuMs += std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_enq1 - t_enq0).count();
+        _profTrtGpuMs += ms_trt;
+        _profD2hMs += ms_d2h;
+    }
 
     const int proto_channels = static_cast<int>(_output1Shape[1]);
     const int net_width = _isNmsEmbedded ? static_cast<int>(_output0Shape[2]) : static_cast<int>(_output0Shape[1]);
@@ -535,8 +627,13 @@ bool Yolov8SegTrt::DetectRawBoxesGpu(cv::Mat& srcImg,
         proto_rows.push_back(r);
     }
 
-    if (boxes.empty())
+    if (boxes.empty()) {
+        if (_profileEnabled) {
+            auto t_parse1 = std::chrono::steady_clock::now();
+            _profCpuParseMs += std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_parse1 - t_parse0).count();
+        }
         return true;
+    }
 
     std::vector<int> keep;
     if (_isNmsEmbedded) {
@@ -558,6 +655,10 @@ bool Yolov8SegTrt::DetectRawBoxesGpu(cv::Mat& srcImg,
         std::memcpy(det.coeffs, row_ptr + proto_offset, (size_t)proto_copy_cnt * sizeof(float));
         detections.push_back(det);
     }
+    if (_profileEnabled) {
+        auto t_parse1 = std::chrono::steady_clock::now();
+        _profCpuParseMs += std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_parse1 - t_parse0).count();
+    }
     return true;
 }
 
@@ -577,7 +678,8 @@ bool Yolov8SegTrt::BuildInstanceMapGpu(int srcWidth, int srcHeight,
     const int seg_c = static_cast<int>(_output1Shape[1]);
     const int seg_h = static_cast<int>(_output1Shape[2]);
     const int seg_w = static_cast<int>(_output1Shape[3]);
-    return gpuPostprocessCompositeAndErode(
+    auto t_b0 = std::chrono::steady_clock::now();
+    bool ok = gpuPostprocessCompositeAndErode(
         _gpuCtx,
         static_cast<const float*>(_output1Device),
         seg_c, seg_h, seg_w,
@@ -590,4 +692,9 @@ bool Yolov8SegTrt::BuildInstanceMapGpu(int srcWidth, int srcHeight,
         static_cast<int>(outInstanceMap.step),
         _stream
     );
+    if (_profileEnabled) {
+        auto t_b1 = std::chrono::steady_clock::now();
+        _profPostTotalMs += std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(t_b1 - t_b0).count();
+    }
+    return ok;
 }

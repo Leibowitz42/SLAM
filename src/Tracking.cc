@@ -1763,27 +1763,20 @@ namespace ORB_SLAM3
             cv::Mat dilatedMask;
             if (!lastMask.empty()) {
                 if (sDilateDownsample) {
-                    static const cv::Mat kDsH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateDsKernel, 1));
-                    static const cv::Mat kDsV = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, sDilateDsKernel));
-                    cv::Mat downsampledMask, tmpDs, downsampledDilated;
+                    static const cv::Mat kDs2D = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateDsKernel, sDilateDsKernel));
+                    cv::Mat downsampledMask, downsampledDilated;
                     cv::resize(lastMask, downsampledMask, cv::Size(), 0.25, 0.25, cv::INTER_NEAREST);
-                    cv::dilate(downsampledMask, tmpDs, kDsH);
-                    cv::dilate(tmpDs, downsampledDilated, kDsV);
+                    cv::dilate(downsampledMask, downsampledDilated, kDs2D);
                     cv::resize(downsampledDilated, dilatedMask, lastMask.size(), 0, 0, cv::INTER_NEAREST);
                 } else {
-                    static const cv::Mat kDilH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateKernel, 1));
-                    static const cv::Mat kDilV = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, sDilateKernel));
-                    cv::Mat tmpDil;
-                    cv::dilate(lastMask, tmpDil, kDilH);
-                    cv::dilate(tmpDil, dilatedMask, kDilV);
+                    static const cv::Mat kDil2D = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(sDilateKernel, sDilateKernel));
+                    cv::dilate(lastMask, dilatedMask, kDil2D);
                 }
             }
             if (bHasGeomMask) {
-                static const cv::Mat kGeomH = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 1));
-                static const cv::Mat kGeomV = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(1, 7));
-                cv::Mat tmpGeom, geomDil;
-                cv::dilate(mGeomDynamicMask, tmpGeom, kGeomH);
-                cv::dilate(tmpGeom, geomDil, kGeomV);
+                static const cv::Mat kGeom7 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(7, 7));
+                cv::Mat geomDil;
+                cv::dilate(mGeomDynamicMask, geomDil, kGeom7);
                 if (dilatedMask.empty()) {
                     dilatedMask = geomDil;
                 } else if (geomDil.size() == dilatedMask.size()) {

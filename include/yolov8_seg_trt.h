@@ -61,4 +61,21 @@ private:
     // GPU Preprocessing context
     GpuPreprocessContext _gpuCtx;
     bool _gpuPreprocessInited = false;
+
+    // Opt-in profiling (SLAM_PROFILE_YOLO=1)
+    bool _profileEnabled = false;
+    void* _evStart = nullptr;
+    void* _evAfterPre = nullptr;
+    void* _evAfterTrt = nullptr;
+    void* _evAfterD2h = nullptr;
+    int _profFrames = 0;
+    int _profMode = 0; // 1 = legacy OnnxDetectGpu, 2 = fast DetectRawBoxesGpu+BuildInstanceMapGpu
+    double _profPreGpuMs = 0.0;
+    double _profEnqueueCpuMs = 0.0;
+    double _profTrtGpuMs = 0.0;
+    double _profD2hMs = 0.0;
+    double _profCpuParseMs = 0.0;
+    double _profPostTotalMs = 0.0;
+    void InitProfilerIfEnabled();
+    void DestroyProfiler();
 };

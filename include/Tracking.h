@@ -82,6 +82,7 @@ public:
     void SetLoopClosing(LoopClosing* pLoopClosing);
     void SetViewer(Viewer* pViewer);
     void SetDetector(YoloDetection* pDetector);
+    void StopSemanticWorker();
     void SetStepByStep(bool bSet);
     bool GetStepByStep();
     // 传入当前帧和需要检测的实例 ID
@@ -405,7 +406,6 @@ protected:
 
     // Persistent semantic worker thread (avoids per-frame std::async spawn/join overhead)
     void EnsureSemanticWorkerStarted();
-    void StopSemanticWorker();
     void SemanticWorkerLoop();
 
     std::thread mSemWorkerThread;

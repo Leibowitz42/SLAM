@@ -386,7 +386,10 @@ void System::Shutdown()
     if(mpDetector)
     {
         // 先通知 Tracking 不再使用 Detector
-        if(mpTracker) mpTracker->SetDetector(nullptr);
+        if(mpTracker) {
+            mpTracker->StopSemanticWorker();
+            mpTracker->SetDetector(nullptr);
+        }
         
         delete mpDetector;
         mpDetector = nullptr;
